@@ -1,0 +1,144 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (default deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidLicenseKeyId(id) {
+      return id is string
+        && id.size() >= 6
+        && id.size() <= 64
+        && id.matches('^[A-Z0-9_\\-]+$');
+    }
+
+    function isValidUid(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedEmail() && (
+        request.auth.token.email == 'pcdip24@gmail.com'
+        || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidLicenseRecord(data, licenseKey) {
+      return data.keys().hasAll([
+          'id', 'key', 'customerLabel', 'durationMinutes', 'createdAt', 'expiresAt', 'active', 'serverUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'key', 'customerLabel', 'durationMinutes', 'createdAt', 'expiresAt', 'active', 'serverUpdatedAt'
+        ])
+        && isValidLicenseKeyId(data.id)
+        && data.id == licenseKey
+        && isValidLicenseKeyId(data.key)
+        && data.key == licenseKey
+        && data.customerLabel is string
+        && data.customerLabel.size() >= 1
+        && data.customerLabel.size() <= 100
+        && data.durationMinutes is number
+        && data.durationMinutes > 0
+        && data.durationMinutes <= 5256000
+        && data.createdAt is number
+        && data.createdAt > 0
+        && data.expiresAt is number
+        && data.expiresAt > 0
+        && data.active is bool
+        && data.serverUpdatedAt == request.time;
+    }
+
+    function isValidCustomerProfile(data, licenseKey) {
+      return data.keys().hasAll([
+          'id', 'licenseKey', 'customerName', 'email', 'phone', 'address', 'createdAt', 'serverUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'licenseKey', 'customerName', 'email', 'phone', 'address', 'createdAt', 'serverUpdatedAt'
+        ])
+        && isValidLicenseKeyId(data.id)
+        && data.id == licenseKey
+        && isValidLicenseKeyId(data.licenseKey)
+        && data.licenseKey == licenseKey
+        && data.customerName is string
+        && data.customerName.size() >= 1
+        && data.customerName.size() <= 120
+        && data.email is string
+        && data.email.size() <= 160
+        && data.phone is string
+        && data.phone.size() <= 40
+        && data.address is string
+        && data.address.size() <= 300
+        && data.createdAt is number
+        && data.createdAt > 0
+        && data.serverUpdatedAt == request.time;
+    }
+
+    // Non-PII license validation records:
+    // Any device knowing an exact valid key ID can verify it via single-doc get;
+    // Listing all keys and any mutation are strictly restricted to verified Admin.
+    match /photoshop_d_licenses/{licenseKey} {
+      allow get: if isValidLicenseKeyId(licenseKey);
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidLicenseKeyId(licenseKey)
+        && isValidLicenseRecord(incoming(), licenseKey);
+      allow update: if isAdmin()
+        && isValidLicenseKeyId(licenseKey)
+        && isValidLicenseRecord(incoming(), licenseKey)
+        && incoming().id == existing().id
+        && incoming().key == existing().key
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'customerLabel', 'durationMinutes', 'expiresAt', 'active', 'serverUpdatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidLicenseKeyId(licenseKey);
+    }
+
+    // Isolated PII customer contact records (Admin only)
+    match /photoshop_d_customer_profiles/{licenseKey} {
+      allow get: if isAdmin() && isValidLicenseKeyId(licenseKey);
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidLicenseKeyId(licenseKey)
+        && isValidCustomerProfile(incoming(), licenseKey)
+        && existsAfter(/databases/$(database)/documents/photoshop_d_licenses/$(licenseKey));
+      allow update: if isAdmin()
+        && isValidLicenseKeyId(licenseKey)
+        && isValidCustomerProfile(incoming(), licenseKey)
+        && incoming().id == existing().id
+        && incoming().licenseKey == existing().licenseKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'customerName', 'email', 'phone', 'address', 'serverUpdatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidLicenseKeyId(licenseKey);
+    }
+
+    // Trusted Admin Role Docs (immutable from client SDK)
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidUid(adminId) && request.auth.uid == adminId;
+      allow list, create, update, delete: if false;
+    }
+  }
+}

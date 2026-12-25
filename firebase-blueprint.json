@@ -1,0 +1,150 @@
+{
+  "entities": {
+    "LicenseRecord": {
+      "title": "LicenseRecord",
+      "description": "Non-PII Photoshop.D device locker license key record used for key validation and expiry enforcement.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Normalized uppercase license key identifier.",
+          "minLength": 6,
+          "maxLength": 64,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "key": {
+          "type": "string",
+          "description": "License key string entered in the Device Locker.",
+          "minLength": 6,
+          "maxLength": 64,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "customerLabel": {
+          "type": "string",
+          "description": "Non-PII customer display label.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "durationMinutes": {
+          "type": "number",
+          "description": "Configured validity duration in minutes."
+        },
+        "createdAt": {
+          "type": "number",
+          "description": "Creation epoch timestamp in milliseconds."
+        },
+        "expiresAt": {
+          "type": "number",
+          "description": "Expiration epoch timestamp in milliseconds."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the license key is currently enabled by Admin."
+        },
+        "serverUpdatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation or last update."
+        }
+      },
+      "required": [
+        "id",
+        "key",
+        "customerLabel",
+        "durationMinutes",
+        "createdAt",
+        "expiresAt",
+        "active",
+        "serverUpdatedAt"
+      ]
+    },
+    "CustomerProfile": {
+      "title": "CustomerProfile",
+      "description": "Isolated PII customer contact record linked to a Photoshop.D license key. Accessible only by verified Admin.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Normalized license key identifier matching LicenseRecord.",
+          "minLength": 6,
+          "maxLength": 64,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "licenseKey": {
+          "type": "string",
+          "description": "Associated license key.",
+          "minLength": 6,
+          "maxLength": 64,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "customerName": {
+          "type": "string",
+          "description": "Customer full name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "description": "Customer email address.",
+          "maxLength": 160
+        },
+        "phone": {
+          "type": "string",
+          "description": "Customer phone number.",
+          "maxLength": 40
+        },
+        "address": {
+          "type": "string",
+          "description": "Customer physical or city address.",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "number",
+          "description": "Creation epoch timestamp in milliseconds."
+        },
+        "serverUpdatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation or last update."
+        }
+      },
+      "required": [
+        "id",
+        "licenseKey",
+        "customerName",
+        "email",
+        "phone",
+        "address",
+        "createdAt",
+        "serverUpdatedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Trusted administrator marker document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "maxLength": 16
+        }
+      },
+      "required": ["role"]
+    }
+  },
+  "firestore": {
+    "/photoshop_d_licenses/{licenseKey}": {
+      "schema": { "$ref": "#/entities/LicenseRecord" },
+      "description": "Non-PII license records. Customers verify a single key by ID; verified Admin manages and lists all keys."
+    },
+    "/photoshop_d_customer_profiles/{licenseKey}": {
+      "schema": { "$ref": "#/entities/CustomerProfile" },
+      "description": "Isolated PII customer contact records. Strictly restricted to verified Admin."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Verified administrator role documents."
+    }
+  }
+}
