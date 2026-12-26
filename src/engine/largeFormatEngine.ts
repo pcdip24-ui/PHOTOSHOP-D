@@ -725,17 +725,27 @@ export function assessFormatExportFeasibility(
   docW: number,
   docH: number,
   dpi: number,
-  format: 'png' | 'jpg' | 'webp' | 'bmp' | 'tiff' | 'svg' | 'pdf' | 'pdf-unmerged' | 'psd' | 'psd_d'
+  format: 'png' | 'jpg' | 'webp' | 'bmp' | 'tiff' | 'bigtiff' | 'svg' | 'pdf' | 'pdf-unmerged' | 'psd' | 'psd_d' | 'psdl'
 ): {
   mode: 'single' | 'strip-tiles' | 'virtual-master';
   singleSupported: boolean;
   message: string;
 } {
-  if (format === 'psd_d') {
+  if (format === 'psd_d' || format === 'psdl') {
     return {
       mode: 'virtual-master',
       singleSupported: true,
-      message: 'Saves exact virtual dimensions, DPI, layers, shapes, text, and images with zero downscaling.',
+      message:
+        format === 'psdl'
+          ? 'Tiled PSDL container stores 512×512 CRC32-verified pixel tiles + separate editable layers, masks, effects & text.'
+          : 'Saves exact virtual dimensions, DPI, layers, shapes, text, and images with zero downscaling.',
+    };
+  }
+  if (format === 'bigtiff') {
+    return {
+      mode: 'virtual-master',
+      singleSupported: true,
+      message: 'BigTIFF (64-bit offsets/IFDs) supports multi-GB & tiled documents while embedding Photoshop D layers cleanly.',
     };
   }
   if (format === 'svg') {
@@ -776,6 +786,6 @@ export function assessFormatExportFeasibility(
   return {
     mode: 'strip-tiles',
     singleSupported: false,
-    message: `${docW.toLocaleString()} × ${docH.toLocaleString()} px exceeds browser single-file encoder limits. Use Tiled Strip Export (${strips.length} exact-resolution ${strips[0].width}×${strips[0].height}px tiles + manifest) or .psd_d / SVG master — zero silent downscaling.`,
+    message: `${docW.toLocaleString()} × ${docH.toLocaleString()} px exceeds browser single-file encoder limits. Use BigTIFF / Tiled .psdl / Strip Tiles (${strips.length} exact-resolution ${strips[0].width}×${strips[0].height}px tiles with zero silent downscaling) or .psd_d / SVG master.`,
   };
 }

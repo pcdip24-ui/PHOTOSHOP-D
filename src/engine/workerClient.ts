@@ -3,6 +3,7 @@ import { applyCameraRaw, CameraRawParams, computeHistogram, HistogramData } from
 import { applyPortraitRetouch, PortraitRetouchParams } from './retouching';
 import { PixelBuffer } from './types';
 import { detectHardwareCapabilities, getProfileBudget, perfMetrics } from './performanceEngine';
+import { backgroundTaskManager, BackgroundTaskKind } from './taskManager';
 import type { PixelWorkerRequest, PixelWorkerResponse } from '../workers/pixelWorker';
 
 interface WorkerSlot {
@@ -89,15 +90,37 @@ function runPixelJob(
   isCancelled?: () => boolean
 ): Promise<PixelBuffer | null> {
   if (isCancelled?.()) return Promise.resolve(null);
+  const totalBytes = src.data.byteLength;
+  const taskKind: BackgroundTaskKind = 'filter';
+  const filterName = kind === 'filter' ? `Filter: ${(params as FilterParams).id}` : kind === 'camera-raw' ? 'Camera Raw Filter' : 'Portrait Retouch';
+  const shouldTrack = src.width * src.height >= 262_144;
+  const taskHandle = shouldTrack
+    ? backgroundTaskManager.startTask(taskKind, filterName, {
+        totalBytes,
+        cancellable: true,
+        detail: `${src.width}×${src.height}`,
+      })
+    : null;
+  const checkCancelled = () => Boolean(isCancelled?.() || taskHandle?.signal.aborted);
+
   const slot = pickWorkerSlot();
   if (!slot) {
     return new Promise((resolve) => {
       setTimeout(() => {
-        if (isCancelled?.()) {
+        if (checkCancelled()) {
+          if (taskHandle) backgroundTaskManager.cancelTask(taskHandle.id);
           resolve(null);
           return;
         }
-        resolve(fallback());
+        try {
+          taskHandle?.update({ progress: 55, bytesProcessed: Math.round(totalBytes * 0.55), detail: 'Processing on CPU fallback' });
+          const out = fallback();
+          taskHandle?.complete('Completed');
+          resolve(out);
+        } catch (err) {
+          taskHandle?.fail(err instanceof Error ? err.message : 'Filter failed');
+          resolve(null);
+        }
       }, 0);
     });
   }
@@ -105,18 +128,29 @@ function runPixelJob(
   return new Promise((resolve) => {
     const jobId = nextJobId++;
     slot.busyJobs++;
+    taskHandle?.update({ progress: 25, bytesProcessed: Math.round(totalBytes * 0.25), detail: 'Running in Web Worker' });
     pendingJobs.set(jobId, {
       slot,
-      isCancelled,
+      isCancelled: checkCancelled,
       resolve: (msg) => {
-        if (!msg || !msg.ok || msg.kind !== 'pixels') {
-          if (!isCancelled?.()) {
-            resolve(fallback());
-            return;
-          }
+        if (checkCancelled()) {
+          if (taskHandle) backgroundTaskManager.cancelTask(taskHandle.id);
           resolve(null);
           return;
         }
+        if (!msg || !msg.ok || msg.kind !== 'pixels') {
+          if (!checkCancelled()) {
+            taskHandle?.update({ progress: 75, bytesProcessed: Math.round(totalBytes * 0.75), detail: 'Worker fallback' });
+            const out = fallback();
+            taskHandle?.complete('Completed');
+            resolve(out);
+            return;
+          }
+          if (taskHandle) backgroundTaskManager.cancelTask(taskHandle.id);
+          resolve(null);
+          return;
+        }
+        taskHandle?.complete('Completed');
         resolve({
           width: msg.width,
           height: msg.height,

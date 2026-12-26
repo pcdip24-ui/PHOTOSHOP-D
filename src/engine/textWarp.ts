@@ -30,7 +30,9 @@ export type FontCategory =
   | 'english-script'
   | 'english-display'
   | 'english-mono'
-  | 'bengali';
+  | 'bengali'
+  | 'hindi'
+  | 'unicode';
 
 export interface FontEntry {
   family: string;
@@ -39,6 +41,9 @@ export interface FontEntry {
   google?: boolean;
   weights?: string;
   source?: 'custom' | 'local' | 'builtin';
+  isVariable?: boolean;
+  axes?: string[];
+  availableStyles?: string[];
 }
 
 export interface StoredCustomFont {
@@ -47,26 +52,28 @@ export interface StoredCustomFont {
   category: FontCategory;
   sample: string;
   addedAt: number;
+  isVariable?: boolean;
+  axes?: string[];
 }
 
 export interface FontDownloadSite {
   name: string;
   url: string;
-  language: 'English' | 'Bengali' | 'Both';
+  language: 'English' | 'Bengali' | 'Hindi' | 'Both';
   note: string;
 }
 
 export const FONT_DOWNLOAD_SITES: FontDownloadSite[] = [
-  { name: 'Google Fonts (English & Bengali)', url: 'https://fonts.google.com/?subset=bengali', language: 'Both', note: 'Free open-source fonts' },
+  { name: 'Google Fonts (English, বাংলা & हिन्दी)', url: 'https://fonts.google.com/?subset=bengali', language: 'Both', note: 'Free open-source fonts (Bengali, Hindi, English)' },
   { name: 'Lipighor (লিপিঘর)', url: 'https://lipighor.com/', language: 'Bengali', note: 'Stylish Bangla Unicode & ANSI fonts' },
   { name: 'FontBD (ফন্টবিডি)', url: 'https://fontbd.com/', language: 'Bengali', note: 'Popular Bengali stylish & poster fonts' },
   { name: 'FreeBanglaFont', url: 'https://www.freebanglafont.com/', language: 'Bengali', note: 'Large Bangla font collection' },
   { name: 'OmicronLab Bengali Fonts', url: 'https://www.omicronlab.com/bangla-fonts.html', language: 'Bengali', note: 'Kalpurush, Siyam Rupali & Nikosh' },
   { name: 'Ekushey Fonts', url: 'https://ekushey.org/fonts/', language: 'Bengali', note: 'Classic Unicode Bengali fonts' },
+  { name: 'Google Fonts Devanagari (हिन्दी)', url: 'https://fonts.google.com/?subset=devanagari', language: 'Hindi', note: 'Noto Sans Devanagari, Hind, Kalam & Teko' },
   { name: 'DaFont', url: 'https://www.dafont.com/', language: 'English', note: 'Script, calligraphy, display & retro' },
   { name: 'FontSpace', url: 'https://www.fontspace.com/', language: 'English', note: 'Free stylish & decorative fonts' },
   { name: 'Font Squirrel', url: 'https://www.fontsquirrel.com/', language: 'English', note: 'Commercial-free pro fonts' },
-  { name: '1001 Fonts', url: 'https://www.1001fonts.com/', language: 'English', note: 'Trending poster & handwriting fonts' },
 ];
 
 export const FONT_CATALOG: FontEntry[] = [
@@ -88,6 +95,24 @@ export const FONT_CATALOG: FontEntry[] = [
   { family: 'SutonnyMJ', category: 'bengali', sample: 'সুতন্নী এমজে' },
   { family: 'Li Ador Noirrit', category: 'bengali', sample: 'আদর নৈঋত' },
   { family: 'Bornomala', category: 'bengali', sample: 'বর্ণমালা বাংলা' },
+  { family: 'Shonar Bangla', category: 'bengali', sample: 'সোনার বাংলা' },
+  { family: 'Vrinda', category: 'bengali', sample: 'বৃন্দা বাংলা' },
+
+  // Hindi / Devanagari Stylish & Editorial Fonts
+  { family: 'Noto Sans Devanagari', category: 'hindi', sample: 'हिन्दी सुंदर', google: true, weights: '400;500;600;700', isVariable: true },
+  { family: 'Noto Serif Devanagari', category: 'hindi', sample: 'हिन्दी साहित्य', google: true, weights: '400;600;700' },
+  { family: 'Hind', category: 'hindi', sample: 'हिन्द क्लीन', google: true, weights: '400;500;600;700' },
+  { family: 'Teko', category: 'hindi', sample: 'टेको पोस्टर', google: true, weights: '400;600;700' },
+  { family: 'Rozha One', category: 'hindi', sample: 'रोज़ा हेडलाइन', google: true, weights: '400' },
+  { family: 'Kalam', category: 'hindi', sample: 'कलम लिखावट', google: true, weights: '400;700' },
+  { family: 'Tiro Devanagari Hindi', category: 'hindi', sample: 'तिरो देवनागरी', google: true, weights: '400' },
+  { family: 'Mangal', category: 'hindi', sample: 'मंगल हिन्दी' },
+  { family: 'Aparajita', category: 'hindi', sample: 'अपराजिता हिन्दी' },
+
+  // Multi-script Unicode System Fonts
+  { family: 'Noto Sans', category: 'unicode', sample: 'Unicode Aa বাংলা हिन्दी', google: true, weights: '400;500;600;700', isVariable: true },
+  { family: 'Nirmala UI', category: 'unicode', sample: 'Nirmala বাংলা हिन्दी' },
+  { family: 'Segoe UI', category: 'unicode', sample: 'Segoe UI Windows' },
 
   // English Sans / Modern
   { family: 'Plus Jakarta Sans', category: 'english-sans', sample: 'Modern Sans', google: true, weights: '400;500;600;700' },
@@ -188,19 +213,75 @@ const FONTS_DB_NAME = 'photoshop_d_fonts_db';
 const FONTS_STORE_NAME = 'fonts';
 
 const BENGALI_NAME_PATTERN =
-  /[\u0980-\u09FF]|bangla|bengali|\bbeng\b|lipi|kalpurush|solaiman|nikosh|siyam|sutonny|bijoy|bornomala|hind|siliguri|galada|baloo|atma|mina|anek|alkatra|tiro|ador|noirrit|mukti|vrinda|ekushey|shonar|nirmala|charu|chandan|pondit|ruposhi|lohit|kongsho|boshonto|mayabi|dhansiri|shurjo|kotha|kobita|akshar|amar|desh|shree|taka|chitra|bangladesh|kolkata|dhaka|^li\s/i;
+  /[\u0980-\u09FF]|bangla|bengali|\bbeng\b|lipi|kalpurush|solaiman|nikosh|siyam|sutonny|bijoy|bornomala|siliguri|galada|baloo da|atma|mina|anek bangla|alkatra|tiro bangla|ador|noirrit|mukti|vrinda|ekushey|shonar|charu|chandan|pondit|ruposhi|lohit bengali|kongsho|boshonto|mayabi|dhansiri|shurjo|kotha|kobita|akshar|amar|desh|shree|taka|chitra|bangladesh|kolkata|dhaka|^li\s/i;
+
+const HINDI_NAME_PATTERN =
+  /[\u0900-\u097F]|hindi|devanagari|mangal|aparajita|kokila|utsaah|kruti|chanakya|rozha|kalam|teko|\bhind\b|lohit devanagari|tiro devanagari/i;
+
+const UNICODE_NAME_PATTERN =
+  /unicode|nirmala|segoe ui|noto sans(?! bengali| devanagari)|arial unicode|kohinoor/i;
 
 const SCRIPT_NAME_PATTERN =
   /script|hand|brush|callig|signature|cursive|pacifico|lobster|vibes|dancing|italic/i;
 
 export function detectFontCategory(name: string): { category: FontCategory; sample: string } {
   if (BENGALI_NAME_PATTERN.test(name)) {
-    return { category: 'bengali', sample: 'বাংলা সুন্দর' };
+    return { category: 'bengali', sample: 'বাংলা যুক্তাক্ষর সুন্দর' };
+  }
+  if (HINDI_NAME_PATTERN.test(name)) {
+    return { category: 'hindi', sample: 'हिन्दी संयुक्त अक्षर' };
+  }
+  if (UNICODE_NAME_PATTERN.test(name)) {
+    return { category: 'unicode', sample: 'Unicode বাংলা हिन्दी' };
   }
   if (SCRIPT_NAME_PATTERN.test(name)) {
     return { category: 'english-script', sample: 'Stylish Aa' };
   }
   return { category: 'english-display', sample: 'Stylish Aa' };
+}
+
+/**
+ * Inspect OpenType/TrueType binary tables for the 'fvar' Variable Font axis table.
+ */
+export function detectVariableFontAxes(buffer: ArrayBuffer): { isVariable: boolean; axes: string[] } {
+  if (buffer.byteLength < 12) return { isVariable: false, axes: [] };
+  try {
+    const view = new DataView(buffer);
+    const sfntTag = view.getUint32(0, false);
+    const isSfnt = sfntTag === 0x00010000 || sfntTag === 0x4f54544f || sfntTag === 0x74727565;
+    if (!isSfnt) return { isVariable: false, axes: [] };
+    const numTables = view.getUint16(4, false);
+    const maxTables = Math.min(numTables, Math.floor((buffer.byteLength - 12) / 16));
+    let fvarOffset = 0;
+    let fvarLength = 0;
+    for (let i = 0; i < maxTables; i++) {
+      const recOff = 12 + i * 16;
+      const tag =
+        String.fromCharCode(view.getUint8(recOff), view.getUint8(recOff + 1), view.getUint8(recOff + 2), view.getUint8(recOff + 3));
+      if (tag === 'fvar') {
+        fvarOffset = view.getUint32(recOff + 8, false);
+        fvarLength = view.getUint32(recOff + 12, false);
+        break;
+      }
+    }
+    if (!fvarOffset || fvarOffset + 16 > buffer.byteLength || fvarLength < 16) {
+      return { isVariable: false, axes: [] };
+    }
+    const axesArrayOffset = fvarOffset + view.getUint16(fvarOffset + 4, false);
+    const axisCount = view.getUint16(fvarOffset + 8, false);
+    const axisSize = view.getUint16(fvarOffset + 10, false);
+    const axes: string[] = [];
+    for (let a = 0; a < axisCount; a++) {
+      const aOff = axesArrayOffset + a * axisSize;
+      if (aOff + 4 > buffer.byteLength) break;
+      axes.push(
+        String.fromCharCode(view.getUint8(aOff), view.getUint8(aOff + 1), view.getUint8(aOff + 2), view.getUint8(aOff + 3))
+      );
+    }
+    return { isVariable: axes.length > 0, axes };
+  } catch {
+    return { isVariable: false, axes: [] };
+  }
 }
 
 function openFontsDB(): Promise<IDBDatabase> {
@@ -284,6 +365,7 @@ export async function registerCustomFontFile(file: File): Promise<FontEntry> {
   const rawName = file.name.replace(/\.(ttf|otf|woff2?|eot)$/i, '').replace(/[_-]+/g, ' ').trim();
   const familyName = rawName || `CustomFont${Date.now()}`;
   const buffer = await file.arrayBuffer();
+  const varInfo = detectVariableFontAxes(buffer);
   const face = new FontFace(familyName, buffer.slice(0));
   const loaded = await face.load();
   document.fonts.add(loaded);
@@ -295,11 +377,20 @@ export async function registerCustomFontFile(file: File): Promise<FontEntry> {
       category,
       sample,
       addedAt: Date.now(),
+      isVariable: varInfo.isVariable,
+      axes: varInfo.axes,
     });
   } catch {
     // Font still works in the current session if storage quota is blocked
   }
-  return { family: familyName, category, sample, source: 'custom' };
+  return {
+    family: familyName,
+    category,
+    sample,
+    source: 'custom',
+    isVariable: varInfo.isVariable,
+    axes: varInfo.axes,
+  };
 }
 
 export async function hydrateStoredCustomFonts(): Promise<FontEntry[]> {
@@ -318,6 +409,8 @@ export async function hydrateStoredCustomFonts(): Promise<FontEntry[]> {
           category: rec.category,
           sample: rec.sample,
           source: 'custom',
+          isVariable: rec.isVariable,
+          axes: rec.axes,
         });
       } catch {
         // Skip corrupted stored font records
@@ -329,35 +422,76 @@ export async function hydrateStoredCustomFonts(): Promise<FontEntry[]> {
   }
 }
 
+export interface DesktopFontBridge {
+  listSystemFonts?: () => Promise<Array<{ family: string; style?: string; fullName?: string }>>;
+}
+
 export async function queryInstalledLocalFonts(): Promise<{
   fonts: FontEntry[];
   status: 'ok' | 'unsupported' | 'denied';
+  sourceType: 'bridge' | 'browser-api' | 'none';
 }> {
-  if (typeof window === 'undefined') return { fonts: [], status: 'unsupported' };
-  const queryFn = (window as unknown as {
-    queryLocalFonts?: () => Promise<Array<{ family: string; fullName?: string }>>;
-  }).queryLocalFonts;
-  if (typeof queryFn !== 'function') {
-    return { fonts: [], status: 'unsupported' };
-  }
-  try {
-    const raw = await queryFn();
-    const seen = new Set<string>(FONT_CATALOG.map((f) => f.family.toLowerCase()));
-    const result: FontEntry[] = [];
-    for (const item of raw) {
-      const fam = (item.family || '').trim();
-      if (!fam) continue;
-      const key = fam.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const { category, sample } = detectFontCategory(fam);
-      result.push({ family: fam, category, sample, source: 'local' });
+  if (typeof window === 'undefined') return { fonts: [], status: 'unsupported', sourceType: 'none' };
+  const win = window as unknown as {
+    __PHOTOSHOP_D_BRIDGE__?: DesktopFontBridge;
+    queryLocalFonts?: () => Promise<Array<{ family: string; style?: string; fullName?: string }>>;
+  };
+
+  let raw: Array<{ family: string; style?: string; fullName?: string }> = [];
+  let sourceType: 'bridge' | 'browser-api' | 'none' = 'none';
+
+  if (typeof win.__PHOTOSHOP_D_BRIDGE__?.listSystemFonts === 'function') {
+    try {
+      raw = await win.__PHOTOSHOP_D_BRIDGE__.listSystemFonts();
+      sourceType = 'bridge';
+    } catch {
+      raw = [];
     }
-    result.sort((a, b) => a.family.localeCompare(b.family));
-    return { fonts: result, status: 'ok' };
-  } catch {
-    return { fonts: [], status: 'denied' };
   }
+
+  if (sourceType === 'none') {
+    if (typeof win.queryLocalFonts !== 'function') {
+      return { fonts: [], status: 'unsupported', sourceType: 'none' };
+    }
+    try {
+      raw = await win.queryLocalFonts();
+      sourceType = 'browser-api';
+    } catch {
+      return { fonts: [], status: 'denied', sourceType: 'none' };
+    }
+  }
+
+  const builtinSet = new Set<string>(FONT_CATALOG.map((f) => f.family.toLowerCase()));
+  const grouped = new Map<string, { family: string; styles: Set<string>; isVar: boolean }>();
+  for (const item of raw) {
+    const fam = (item.family || '').trim();
+    if (!fam) continue;
+    const key = fam.toLowerCase();
+    const existing = grouped.get(key) ?? { family: fam, styles: new Set<string>(), isVar: false };
+    if (item.style) {
+      existing.styles.add(item.style);
+      if (/var/i.test(item.style) || /var/i.test(item.fullName || '')) {
+        existing.isVar = true;
+      }
+    }
+    grouped.set(key, existing);
+  }
+
+  const result: FontEntry[] = [];
+  for (const [key, info] of grouped.entries()) {
+    if (builtinSet.has(key)) continue;
+    const { category, sample } = detectFontCategory(info.family);
+    result.push({
+      family: info.family,
+      category,
+      sample,
+      source: 'local',
+      isVariable: info.isVar,
+      availableStyles: Array.from(info.styles),
+    });
+  }
+  result.sort((a, b) => a.family.localeCompare(b.family));
+  return { fonts: result, status: 'ok', sourceType };
 }
 
 const FRACTION_MAP: Record<string, string> = {
@@ -407,7 +541,7 @@ export function buildFontString(
 ): string {
   const scale = textData.superscript || textData.subscript ? 0.583 : textData.smallCaps ? 0.82 : 1;
   const effectiveSize = Math.max(6, Math.round(textData.fontSize * scale));
-  return `${textData.italic ? 'italic ' : ''}${textData.fontWeight} ${effectiveSize}px "${textData.fontFamily}", "Hind Siliguri", "Noto Sans Bengali", "Plus Jakarta Sans", sans-serif`;
+  return `${textData.italic ? 'italic ' : ''}${textData.fontWeight} ${effectiveSize}px "${textData.fontFamily}", "Hind Siliguri", "Noto Sans Bengali", "Noto Sans Devanagari", "Nirmala UI", "Plus Jakarta Sans", sans-serif`;
 }
 
 function evalInverseWarpInto(

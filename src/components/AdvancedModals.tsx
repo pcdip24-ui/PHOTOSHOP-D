@@ -5,7 +5,7 @@ import { auth, signInAdminWithGoogle, signOutFirebaseAuth } from '../utils/fireb
 import { getLocalLicenseState, saveLocalLicenseState, mergeLicenseRecords } from '../utils/licenseManager';
 import { fetchAllCloudLicenses, syncLocalLicensesToCloud } from '../utils/licenseCloudSync';
 import { AppPreferences, ColorMode, DocumentState, Layer, PixelBuffer, RecordedAction } from '../engine/types';
-import { ExportFormat } from '../engine/fileFormats';
+import { ExportFormat, getExportCompatibilityWarnings } from '../engine/fileFormats';
 import { DESIGN_TEMPLATES, DesignTemplate } from '../engine/templates';
 import { DEFAULT_PREFERENCES } from '../engine/storage';
 import { applyFilterToBuffer, FilterParams } from '../engine/filters';
@@ -21,16 +21,26 @@ import {
   assessFormatExportFeasibility,
   LARGE_FORMAT_PRESETS,
   validateLargeFormatDocument,
+  pyramidTileCache,
 } from '../engine/largeFormatEngine';
 import { DragGripIndicator, useDraggableDialog } from './FloatingWindow';
 import {
   detectHardwareCapabilities,
+  estimateGpuMemoryBytes,
   formatBytesCompact,
   getProfileBudget,
+  perfMetrics,
+  probeWebGpuCapabilitiesAsync,
   resolveEffectiveProfile,
 } from '../engine/performanceEngine';
 import { CloudInfrastructurePanel } from './CloudInfrastructurePanel';
-import { pyramidTileCache } from '../engine/largeFormatEngine';
+import {
+  clearAllScratchDisk,
+  diskTilePager,
+  getRealStorageQuotaStatus,
+  StorageQuotaStatus,
+} from '../engine/largeFileSystem';
+import { clearCompositorCaches } from '../engine/compositor';
 
 const COLOR_MODE_PROFILES: Record<ColorMode, string[]> = {
   RGB: ['sRGB IEC61966-2.1', 'Display P3', 'Adobe RGB (1998)'],
@@ -465,11 +475,13 @@ export interface SaveAsRequest {
 }
 
 const SAVE_AS_FORMATS: Array<{ value: ExportFormat; label: string; ext: string; supportsLayers: boolean; supportsAlpha: boolean }> = [
+  { value: 'psdl', label: 'PHOTOSHOP D Tiled Large Project (*.PSDL — up to 100GB)', ext: 'psdl', supportsLayers: true, supportsAlpha: true },
+  { value: 'psd_d', label: 'PHOTOSHOP D Native Project (*.PSD_D)', ext: 'psd_d', supportsLayers: true, supportsAlpha: true },
+  { value: 'bigtiff', label: 'BigTIFF 64-bit Large Image (*.BTF;*.TIF)', ext: 'btf', supportsLayers: true, supportsAlpha: true },
   { value: 'psd', label: 'Photoshop (*.PSD;*.PDD)', ext: 'psd', supportsLayers: true, supportsAlpha: true },
   { value: 'pdf', label: 'Photoshop PDF (*.PDF)', ext: 'pdf', supportsLayers: true, supportsAlpha: true },
   { value: 'pdf-unmerged', label: 'Non-Merged PDF — Separate Layers (*.PDF)', ext: 'pdf', supportsLayers: true, supportsAlpha: true },
   { value: 'tiff', label: 'TIFF (*.TIF;*.TIFF)', ext: 'tiff', supportsLayers: true, supportsAlpha: true },
-  { value: 'psd_d', label: 'PHOTOSHOP D Native Project (*.PSD_D)', ext: 'psd_d', supportsLayers: true, supportsAlpha: true },
   { value: 'png', label: 'PNG (*.PNG)', ext: 'png', supportsLayers: false, supportsAlpha: true },
   { value: 'jpg', label: 'JPEG (*.JPG;*.JPEG;*.JPE)', ext: 'jpg', supportsLayers: false, supportsAlpha: false },
   { value: 'webp', label: 'WebP (*.WEBP)', ext: 'webp', supportsLayers: false, supportsAlpha: true },
@@ -489,7 +501,7 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({ doc, initialAsCopy = f
     typeof window !== 'undefined' &&
     typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
 
-  const baseName = doc.name.replace(/\.(psd_d|psd|pdf|tiff?|png|jpe?g|webp|bmp|svg)$/i, '') || 'Untitled';
+  const baseName = doc.name.replace(/\.(psdl|psd_d|psd|pdf|btf|bigtiff?|tiff?|png|jpe?g|webp|bmp|svg)$/i, '') || 'Untitled';
   const [fileName, setFileName] = useState(initialAsCopy ? `${baseName} copy` : baseName);
   const [format, setFormat] = useState<ExportFormat>('psd');
   const [quality, setQuality] = useState(94);
@@ -600,7 +612,14 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({ doc, initialAsCopy = f
               onChange={(e) => {
                 const nextFmt = e.target.value as ExportFormat;
                 setFormat(nextFmt);
-                if (nextFmt === 'pdf-unmerged' || nextFmt === 'psd' || nextFmt === 'psd_d' || nextFmt === 'tiff') {
+                if (
+                  nextFmt === 'psdl' ||
+                  nextFmt === 'bigtiff' ||
+                  nextFmt === 'pdf-unmerged' ||
+                  nextFmt === 'psd' ||
+                  nextFmt === 'psd_d' ||
+                  nextFmt === 'tiff'
+                ) {
                   setIncludeLayers(true);
                 }
               }}
@@ -707,6 +726,19 @@ export const SaveAsModal: React.FC<SaveAsModalProps> = ({ doc, initialAsCopy = f
             )}
           </div>
 
+          {(() => {
+            const compatWarnings = getExportCompatibilityWarnings(doc, format, fmtMeta.supportsLayers ? includeLayers : false);
+            if (compatWarnings.length === 0) return null;
+            return (
+              <div className="bg-amber-950/45 border border-amber-700/60 rounded px-2.5 py-1.5 text-[10.5px] text-amber-200 space-y-0.5">
+                <div className="font-semibold text-amber-100">Format Compatibility Notice</div>
+                {compatWarnings.map((w, idx) => (
+                  <div key={idx}>{w}</div>
+                ))}
+              </div>
+            );
+          })()}
+
           <div className="flex items-center justify-between text-[11px] text-[#9ca3af] px-0.5">
             <span className="truncate">
               Output: <span className="text-white font-mono">{cleanName}.{finalExt}</span>
@@ -788,6 +820,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({ doc, defaultQuality = 
           <label className="block space-y-1">
             <span>Format</span>
             <select value={format} onChange={(e) => setFormat(e.target.value as ExportFormat)} className="w-full bg-[#14161a] border border-[#323640] rounded px-2.5 py-2">
+              <option value="psdl">PHOTOSHOP D Tiled Large Project (.psdl)</option>
+              <option value="psd_d">PHOTOSHOP D Native Project (.psd_d)</option>
+              <option value="bigtiff">BigTIFF 64-bit Large Image (.btf)</option>
               <option value="png">PNG (Lossless RGBA)</option>
               <option value="jpg">JPG / JPEG</option>
               <option value="webp">WebP</option>
@@ -797,14 +832,23 @@ export const ExportModal: React.FC<ExportModalProps> = ({ doc, defaultQuality = 
               <option value="pdf">Photoshop PDF (Composite)</option>
               <option value="pdf-unmerged">Non-Merged PDF (Separate Layers)</option>
               <option value="psd">PSD (Photoshop Compatible Layers)</option>
-              <option value="psd_d">PHOTOSHOP D Native Project (.psd_d)</option>
             </select>
           </label>
           {(() => {
             const feasibility = assessFormatExportFeasibility(doc.width, doc.height, doc.dpi, format);
+            const compatWarnings = getExportCompatibilityWarnings(doc, format, true);
             return (
-              <div className={`text-[10.5px] rounded px-2.5 py-2 border ${feasibility.singleSupported ? 'bg-emerald-950/30 border-emerald-800/50 text-emerald-200' : 'bg-amber-950/45 border-amber-700/60 text-amber-200'}`}>
-                {feasibility.message}
+              <div className="space-y-1.5">
+                <div className={`text-[10.5px] rounded px-2.5 py-2 border ${feasibility.singleSupported ? 'bg-emerald-950/30 border-emerald-800/50 text-emerald-200' : 'bg-amber-950/45 border-amber-700/60 text-amber-200'}`}>
+                  {feasibility.message}
+                </div>
+                {compatWarnings.length > 0 && (
+                  <div className="text-[10.5px] rounded px-2.5 py-1.5 border bg-amber-950/45 border-amber-700/60 text-amber-200 space-y-0.5">
+                    {compatWarnings.map((w, idx) => (
+                      <div key={idx}>{w}</div>
+                    ))}
+                  </div>
+                )}
               </div>
             );
           })()}
@@ -853,6 +897,9 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   const [firebaseUser, setFirebaseUser] = useState<User | null>(() => auth.currentUser);
   const [syncing, setSyncing] = useState(false);
   const [cloudMsg, setCloudMsg] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
+  const [storageQuota, setStorageQuota] = useState<StorageQuotaStatus | null>(null);
+  const [webgpuInfo, setWebgpuInfo] = useState<{ active: boolean; maxBufferMb: number | null; label: string } | null>(null);
+  const [cacheClearMsg, setCacheClearMsg] = useState<string | null>(null);
   const { windowRef, dragging, resetPosition, headerProps } = useDraggableDialog();
 
   useEffect(() => {
@@ -861,6 +908,12 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
     });
     return unsub;
   }, []);
+
+  useEffect(() => {
+    if (tab !== 'performance') return;
+    void getRealStorageQuotaStatus().then(setStorageQuota);
+    void probeWebGpuCapabilitiesAsync().then(setWebgpuInfo);
+  }, [tab]);
 
   return (
     <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
@@ -1174,34 +1227,79 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                 </label>
                 {(() => {
                   const hw = detectHardwareCapabilities();
+                  const perfSnap = perfMetrics.getSnapshot();
                   const budget = getProfileBudget(resolveEffectiveProfile(draft), draft);
                   const tileStats = pyramidTileCache.getStats();
+                  const pagerStats = diskTilePager.getStats();
+                  const gpuVramBytes = estimateGpuMemoryBytes(perfSnap);
                   return (
-                    <div className="flex items-center justify-between gap-2 bg-[#14161a] border border-[#2c303a] rounded px-2.5 py-2 text-[10.5px]">
-                      <div className="text-[#9ca3af] font-mono space-y-0.5">
-                        <div>
-                          {hw.cpuCores} threads · {hw.deviceMemoryGb ? `~${hw.deviceMemoryGb}GB RAM` : 'RAM hidden'} ·{' '}
-                          {hw.webglVersion === 2 ? 'WebGL2' : hw.webglVersion === 1 ? 'WebGL1' : 'CPU'}
-                          {hw.webgpuSupported ? ' + WebGPU' : ''}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2 bg-[#14161a] border border-[#2c303a] rounded px-2.5 py-2 text-[10.5px]">
+                        <div className="text-[#9ca3af] font-mono space-y-0.5 min-w-0">
+                          <div className="truncate">
+                            {hw.cpuCores} threads · {hw.deviceMemoryGb ? `~${hw.deviceMemoryGb}GB RAM` : 'RAM browser-capped'} ·{' '}
+                            {webgpuInfo?.active ? 'WebGPU + ' : ''}
+                            {hw.webglVersion === 2 ? 'WebGL2' : hw.webglVersion === 1 ? 'WebGL1' : 'CPU'}
+                            {hw.isSoftwareGpu ? ' (SW)' : ''}
+                          </div>
+                          <div className="text-[#cbd5e1]">
+                            Profile: {budget.label} · Est. GPU Tex: {formatBytesCompact(gpuVramBytes)}
+                            {webgpuInfo?.maxBufferMb ? ` (max ${webgpuInfo.maxBufferMb} MB)` : ''}
+                          </div>
+                          <div className="text-[#93c5fd]">
+                            Cache: {formatBytesCompact(tileStats.cachedBytes + pagerStats.ramBytes)} / {budget.tileCacheBudgetMb} MB ({tileStats.cachedTiles} GPU + {pagerStats.ramTileCount} RAM / {pagerStats.diskTileCount} Disk tiles)
+                          </div>
                         </div>
-                        <div className="text-[#cbd5e1]">
-                          Active: {budget.label} · Tile {budget.tileSize}px · Cache {formatBytesCompact(tileStats.cachedBytes)} / {budget.tileCacheBudgetMb} MB ({tileStats.cachedTiles} tiles)
-                        </div>
+                        {onOpenPerformanceMonitor && (
+                          <button
+                            type="button"
+                            onClick={onOpenPerformanceMonitor}
+                            className="px-2.5 py-1 rounded bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-sans text-[10.5px] font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            Live Monitor...
+                          </button>
+                        )}
                       </div>
-                      {onOpenPerformanceMonitor && (
-                        <button
-                          type="button"
-                          onClick={onOpenPerformanceMonitor}
-                          className="px-2.5 py-1 rounded bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-sans text-[10.5px] font-medium whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          Live Monitor...
-                        </button>
+
+                      {storageQuota && (
+                        <div className={`rounded px-2.5 py-2 border text-[10.5px] space-y-1 ${storageQuota.lowStorageWarning ? 'bg-red-950/45 border-red-700/70 text-red-200' : 'bg-[#14161a] border-[#2c303a] text-[#cbd5e1]'}`}>
+                          <div className="flex items-center justify-between font-mono">
+                            <span>Disk / {storageQuota.backend.toUpperCase()} Quota</span>
+                            <span>
+                              {formatBytesCompact(storageQuota.usedBytes)} / {storageQuota.quotaBytes > 0 ? formatBytesCompact(storageQuota.quotaBytes) : 'Dynamic'} ({storageQuota.usagePct}%)
+                            </span>
+                          </div>
+                          <div className="text-[10px] text-[#9ca3af] font-mono">
+                            Free: {storageQuota.quotaBytes > 0 ? formatBytesCompact(storageQuota.availableBytes) : 'OS-managed'} · Scratch used: {formatBytesCompact(storageQuota.scratchBytes)}
+                          </div>
+                          {storageQuota.lowStorageWarning && storageQuota.warningText && (
+                            <div className="text-red-200 font-medium">{storageQuota.warningText}</div>
+                          )}
+                        </div>
                       )}
                     </div>
                   );
                 })()}
                 <div className="pt-1.5 border-t border-[#2b2e36] text-[10.5px] font-semibold uppercase tracking-wider text-[#60a5fa]">
-                  Large Document Performance (up to 100 ft)
+                  100GB Virtual Pager, RAM &amp; Scratch Controls
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span>RAM Usage Budget Limit</span>
+                    <span className="font-mono text-[#93c5fd]">{draft.performance.memoryLimitMb} MB</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={512}
+                    max={16384}
+                    step={256}
+                    value={draft.performance.memoryLimitMb}
+                    onChange={(e) => setDraft({ ...draft, performance: { ...draft.performance, memoryLimitMb: Number(e.target.value) } })}
+                    className="w-full accent-[#3b82f6]"
+                  />
+                  <div className="text-[10px] text-[#9ca3af]">
+                    Bounded by your actual OS &amp; browser heap limits; exceeding this spills tiles to OPFS/scratch disk automatically.
+                  </div>
                 </div>
                 <div className="grid grid-cols-2 gap-2.5">
                   <label className="flex items-center justify-between gap-2">
@@ -1221,7 +1319,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                     </select>
                   </label>
                   <label className="flex items-center justify-between gap-2">
-                    <span>Tile Cache (MB)</span>
+                    <span>Cache Alloc (MB)</span>
                     <input
                       type="number"
                       min={16}
@@ -1242,7 +1340,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                     />
                   </label>
                   <label className="flex items-center justify-between cursor-pointer">
-                    <span>Background Tile Rendering</span>
+                    <span>Background Processing</span>
                     <input
                       type="checkbox"
                       checked={draft.performance.backgroundTileRendering !== false}
@@ -1262,7 +1360,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                   />
                 </label>
                 <label className="flex items-center justify-between">
-                  <span>GPU Canvas Acceleration</span>
+                  <span>GPU Acceleration (WebGPU / WebGL2)</span>
                   <input type="checkbox" checked={draft.performance.gpuAcceleration} onChange={(e) => setDraft({ ...draft, performance: { ...draft.performance, gpuAcceleration: e.target.checked } })} />
                 </label>
                 <label className="flex items-center justify-between">
@@ -1277,27 +1375,58 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                     <option value="high">High Quality</option>
                   </select>
                 </label>
-                <label className="flex items-center justify-between">
-                  <span>Max History States</span>
-                  <input type="number" min={10} max={100} value={draft.performance.historyStates} onChange={(e) => setDraft({ ...draft, performance: { ...draft.performance, historyStates: Number(e.target.value) } })} className="w-20 bg-[#14161a] border border-[#323640] rounded px-2 py-1 font-mono" />
-                </label>
-                <label className="flex items-center justify-between">
-                  <span>Cache Levels</span>
-                  <input type="number" min={1} max={8} value={draft.performance.cacheLevels} onChange={(e) => setDraft({ ...draft, performance: { ...draft.performance, cacheLevels: Math.max(1, Math.min(8, Number(e.target.value) || 4)) } })} className="w-20 bg-[#14161a] border border-[#323640] rounded px-2 py-1 font-mono" />
-                </label>
-                <label className="flex items-center justify-between">
-                  <span>Memory Budget (MB)</span>
-                  <input type="number" min={512} max={16384} value={draft.performance.memoryLimitMb} onChange={(e) => setDraft({ ...draft, performance: { ...draft.performance, memoryLimitMb: Number(e.target.value) } })} className="w-24 bg-[#14161a] border border-[#323640] rounded px-2 py-1 font-mono" />
-                </label>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <label className="flex items-center justify-between">
+                    <span>Max History States</span>
+                    <input type="number" min={10} max={100} value={draft.performance.historyStates} onChange={(e) => setDraft({ ...draft, performance: { ...draft.performance, historyStates: Number(e.target.value) } })} className="w-20 bg-[#14161a] border border-[#323640] rounded px-2 py-1 font-mono" />
+                  </label>
+                  <label className="flex items-center justify-between">
+                    <span>Cache Levels</span>
+                    <input type="number" min={1} max={8} value={draft.performance.cacheLevels} onChange={(e) => setDraft({ ...draft, performance: { ...draft.performance, cacheLevels: Math.max(1, Math.min(8, Number(e.target.value) || 4)) } })} className="w-20 bg-[#14161a] border border-[#323640] rounded px-2 py-1 font-mono" />
+                  </label>
+                </div>
                 <label className="flex items-center justify-between gap-3">
-                  <span>Scratch Disk Storage</span>
-                  <input
-                    type="text"
-                    value={draft.performance.scratchDiskLabel}
-                    onChange={(e) => setDraft({ ...draft, performance: { ...draft.performance, scratchDiskLabel: e.target.value } })}
-                    className="w-56 bg-[#14161a] border border-[#323640] rounded px-2 py-1 text-[11px]"
-                  />
+                  <span>Preferred Scratch Disk</span>
+                  <select
+                    value={
+                      draft.performance.scratchDiskLabel === 'OPFS Origin Disk (100GB Virtual Pager)' ||
+                      draft.performance.scratchDiskLabel === 'Browser IndexedDB / Local Cache' ||
+                      draft.performance.scratchDiskLabel === 'Cloud Quota Scratch (.cloud-storage)'
+                        ? draft.performance.scratchDiskLabel
+                        : 'custom'
+                    }
+                    onChange={(e) => {
+                      if (e.target.value !== 'custom') {
+                        setDraft({ ...draft, performance: { ...draft.performance, scratchDiskLabel: e.target.value } });
+                      }
+                    }}
+                    className="w-60 bg-[#14161a] border border-[#323640] rounded px-2 py-1 text-[11px]"
+                  >
+                    <option value="OPFS Origin Disk (100GB Virtual Pager)">OPFS Origin Disk (Recommended)</option>
+                    <option value="Browser IndexedDB / Local Cache">Browser IndexedDB / Local Cache</option>
+                    <option value="Cloud Quota Scratch (.cloud-storage)">Cloud Quota Scratch (.cloud-storage)</option>
+                    <option value="custom">Custom Path / Label</option>
+                  </select>
                 </label>
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const tileFreed = pyramidTileCache.clear();
+                      const pagerFreed = diskTilePager.clear();
+                      const compFreed = clearCompositorCaches();
+                      const { freedBytes: perfFreed } = perfMetrics.releaseUnusedMemory();
+                      const { freedBytes: scratchFreed } = await clearAllScratchDisk();
+                      const total = tileFreed + pagerFreed + compFreed + perfFreed + scratchFreed;
+                      setCacheClearMsg(`Cleared ${formatBytesCompact(total)} from layer cache, tile pager & scratch disk.`);
+                      void getRealStorageQuotaStatus().then(setStorageQuota);
+                    }}
+                    className="px-3 py-1.5 rounded bg-[#272a33] hover:bg-[#353946] text-[#e5e7eb] font-medium cursor-pointer"
+                  >
+                    Clear Cache &amp; Scratch Disk
+                  </button>
+                  {cacheClearMsg && <span className="text-[10.5px] text-emerald-400">{cacheClearMsg}</span>}
+                </div>
               </>
             )}
 
@@ -1577,6 +1706,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
           <button
             type="button"
             onClick={() => {
+              diskTilePager.setBudgetMb(draft.performance.tileCacheBudgetMb ?? 128);
               onSave(draft);
               onClose();
             }}

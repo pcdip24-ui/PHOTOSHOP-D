@@ -18,6 +18,8 @@ export interface HardwareCapabilities {
   jsHeapUsedMb: number | null;
   webglVersion: 0 | 1 | 2;
   webgpuSupported: boolean;
+  webgpuActive: boolean;
+  webgpuMaxBufferMb: number | null;
   gpuRenderer: string;
   maxTextureSize: number;
   isSoftwareGpu: boolean;
@@ -223,6 +225,8 @@ export function detectHardwareCapabilities(forceRefresh = false): HardwareCapabi
     jsHeapUsedMb,
     webglVersion: gpu.version,
     webgpuSupported,
+    webgpuActive: _webgpuProbeCache?.active ?? false,
+    webgpuMaxBufferMb: _webgpuProbeCache?.maxBufferMb ?? null,
     gpuRenderer: gpu.renderer,
     maxTextureSize: gpu.maxTextureSize,
     isSoftwareGpu: gpu.isSoftware,
@@ -232,6 +236,56 @@ export function detectHardwareCapabilities(forceRefresh = false): HardwareCapabi
     detectedRamTier,
   };
   return _cachedHardware;
+}
+
+let _webgpuProbeCache: { active: boolean; maxBufferMb: number | null; label: string } | null = null;
+
+export async function probeWebGpuCapabilitiesAsync(): Promise<{
+  active: boolean;
+  maxBufferMb: number | null;
+  label: string;
+}> {
+  if (_webgpuProbeCache) return _webgpuProbeCache;
+  try {
+    const navGpu = (typeof navigator !== 'undefined'
+      ? (navigator as unknown as {
+          gpu?: {
+            requestAdapter?: () => Promise<{
+              limits?: { maxBufferSize?: number };
+              info?: { architecture?: string; vendor?: string; description?: string };
+            } | null>;
+          };
+        }).gpu
+      : undefined);
+    if (!navGpu || typeof navGpu.requestAdapter !== 'function') {
+      _webgpuProbeCache = { active: false, maxBufferMb: null, label: 'WebGPU Unavailable' };
+      return _webgpuProbeCache;
+    }
+    const adapter = await navGpu.requestAdapter();
+    if (!adapter) {
+      _webgpuProbeCache = { active: false, maxBufferMb: null, label: 'WebGPU Adapter Unavailable' };
+      return _webgpuProbeCache;
+    }
+    const maxBuf = adapter.limits?.maxBufferSize ? Math.round(adapter.limits.maxBufferSize / (1024 * 1024)) : null;
+    const desc = adapter.info?.description || adapter.info?.architecture || adapter.info?.vendor || 'WebGPU Adapter';
+    _webgpuProbeCache = { active: true, maxBufferMb: maxBuf, label: desc };
+    if (_cachedHardware) {
+      _cachedHardware = {
+        ..._cachedHardware,
+        webgpuActive: true,
+        webgpuMaxBufferMb: maxBuf,
+      };
+    }
+    return _webgpuProbeCache;
+  } catch {
+    _webgpuProbeCache = { active: false, maxBufferMb: null, label: 'WebGPU Fallback' };
+    return _webgpuProbeCache;
+  }
+}
+
+export function estimateGpuMemoryBytes(snap: Pick<PerformanceSnapshot, 'compositeWidth' | 'compositeHeight' | 'cachedLayerBytes'>): number {
+  const compositeTex = Math.max(0, snap.compositeWidth) * Math.max(0, snap.compositeHeight) * 4 * 2;
+  return compositeTex + Math.max(0, snap.cachedLayerBytes);
 }
 
 export function resolveEffectiveRamTier(prefs?: AppPreferences): RamTierId {

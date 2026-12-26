@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AnchorPoint,
   AppPreferences,
@@ -93,6 +93,7 @@ import {
   pyramidTileCache,
   selectOptimalTileSize,
 } from '../engine/largeFormatEngine';
+import { BackgroundTaskHandle, backgroundTaskManager } from '../engine/taskManager';
 import { ToolOptionsState } from './ToolOptionsBar';
 
 const ContextLayerThumbnail: React.FC<{ layer: Layer; docWidth: number; docHeight: number }> = ({
@@ -568,6 +569,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
   const pendingBrushSamplesRef = useRef<Array<{ x: number; y: number; pressure: number; tiltX: number }>>([]);
   const gpuStrokeRef = useRef<{
     kind: 'brush' | 'pencil' | 'eraser' | 'clone-stamp';
+    lockedPixels?: boolean;
     activeCtx: CanvasRenderingContext2D;
     tipCanvas: HTMLCanvasElement;
     origCanvas: HTMLCanvasElement | null;
@@ -580,6 +582,8 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     dirtyMaxY: number;
   } | null>(null);
   const gpuTipCacheRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null);
+  const activeStrokeTaskRef = useRef<BackgroundTaskHandle | null>(null);
+  const strokeSampleCountRef = useRef(0);
   const dragRafRef = useRef<number | null>(null);
   const pendingDragFlushRef = useRef<(() => void) | null>(null);
   const wheelRafRef = useRef<number | null>(null);
@@ -1641,10 +1645,17 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     hardness: number,
     colorHex: string,
     mode: 'brush' | 'pencil' | 'eraser' | 'clone-stamp',
-    isBlock: boolean
+    isBlock: boolean,
+    lockedEraserBgHex?: string
   ): HTMLCanvasElement => {
-    const dim = isBlock ? 64 : Math.max(32, Math.min(256, Math.ceil(size)));
-    const key = `${dim}|${Math.round(hardness)}|${mode === 'eraser' || mode === 'clone-stamp' ? '#fff' : colorHex}|${mode}|${isBlock ? 1 : 0}`;
+    const dim = isBlock ? 64 : Math.max(32, Math.min(512, Math.ceil(size)));
+    const effectiveHex =
+      mode === 'eraser'
+        ? lockedEraserBgHex ?? '#ffffff'
+        : mode === 'clone-stamp'
+          ? '#ffffff'
+          : colorHex;
+    const key = `${dim}|${Math.round(hardness)}|${effectiveHex}|${mode}|${isBlock ? 1 : 0}`;
     if (gpuTipCacheRef.current && gpuTipCacheRef.current.key === key) {
       return gpuTipCacheRef.current.canvas;
     }
@@ -1652,7 +1663,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     tip.width = dim;
     tip.height = dim;
     const ctx = tip.getContext('2d')!;
-    const fillHex = mode === 'eraser' || mode === 'clone-stamp' ? '#ffffff' : colorHex;
+    const fillHex = effectiveHex;
     const rgb = hexToRgb(fillHex);
 
     if (isBlock) {
@@ -1801,14 +1812,18 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
         gpu.activeCtx.save();
         gpu.activeCtx.globalCompositeOperation = 'copy';
         gpu.activeCtx.drawImage(gpu.baseCanvas, minX, minY, w, h, minX, minY, w, h);
-        gpu.activeCtx.globalCompositeOperation = 'source-over';
+        gpu.activeCtx.globalCompositeOperation = gpu.lockedPixels ? 'source-atop' : 'source-over';
         gpu.activeCtx.globalAlpha = Math.max(0.01, Math.min(1, brush.opacity / 100));
         gpu.activeCtx.drawImage(gpu.accumCanvas, minX, minY, w, h, minX, minY, w, h);
         gpu.activeCtx.restore();
       }
     } else {
       gpu.activeCtx.save();
-      gpu.activeCtx.globalCompositeOperation = gpu.kind === 'eraser' ? 'destination-out' : 'source-over';
+      gpu.activeCtx.globalCompositeOperation = gpu.lockedPixels
+        ? 'source-atop'
+        : gpu.kind === 'eraser'
+          ? 'destination-out'
+          : 'source-over';
       gpu.activeCtx.globalAlpha = gpu.kind === 'eraser' ? Math.max(0.01, Math.min(1, brush.opacity / 100)) : dabAlpha;
       for (let i = 0; i <= steps; i++) {
         if (dist < 0.5 && i > 0) break;
@@ -2098,6 +2113,17 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     activeLayer &&
     (freeTransformActive || (activeTool === 'move' && toolOptions.showTransformControls));
   const activeBounds = activeLayer ? getLayerBounds(activeLayer, doc.width, doc.height) : null;
+
+  useLayoutEffect(() => {
+    if (!transformBoxGroupRef.current || !activeLayer || !activeBounds) return;
+    if (isDraggingRef.current || nudgeSessionRef.current || transformDragCacheRef.current) return;
+    const cx = activeBounds.x + activeBounds.width / 2;
+    const cy = activeBounds.y + activeBounds.height / 2;
+    transformBoxGroupRef.current.setAttribute(
+      'transform',
+      `rotate(${activeLayer.transform.rotation} ${cx} ${cy})`
+    );
+  });
 
   const startTransformHandle = (handle: TransformHandle, e: React.PointerEvent) => {
     e.stopPropagation();
@@ -2967,13 +2993,28 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       cancelAnimationFrame(brushQueueRafRef.current);
       brushQueueRafRef.current = null;
     }
-    if (strokeFastBlitRef.current && !resolved.isMask && !resolved.lockedPixels && !doc.selection) {
+    strokeSampleCountRef.current = 1;
+    if (activeStrokeTaskRef.current) {
+      activeStrokeTaskRef.current.complete();
+      activeStrokeTaskRef.current = null;
+    }
+    if (brush.size >= 400) {
+      activeStrokeTaskRef.current = backgroundTaskManager.startTask(
+        activeTool === 'eraser' ? 'eraser' : 'brush',
+        activeTool === 'eraser' ? `Giant Eraser (${Math.round(brush.size)}px)` : `Giant Brush (${Math.round(brush.size)}px)`,
+        {
+          cancellable: false,
+          detail: `${workBuf.width}×${workBuf.height}`,
+        }
+      );
+    }
+    if (strokeFastBlitRef.current && !resolved.isMask && !doc.selection) {
       const fast = strokeFastBlitRef.current;
       const actCtx = fast.activeCanvas.getContext('2d');
       const hasScatter = (brush.scattering?.scatter ?? 0) > 0;
       const hasJitter = (brush.shapeDynamics?.sizeJitter ?? 0) > 0 || (brush.shapeDynamics?.angleJitter ?? 0) > 0;
       const gpuMode: 'brush' | 'pencil' | 'eraser' | 'clone-stamp' | null =
-        activeTool === 'clone-stamp'
+        activeTool === 'clone-stamp' && !resolved.lockedPixels
           ? 'clone-stamp'
           : activeTool === 'eraser' &&
               !toolOptions.eraseToHistory &&
@@ -2994,7 +3035,14 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
                 : null;
       if (actCtx && gpuMode) {
         const isBlock = gpuMode === 'eraser' && toolOptions.eraserMode === 'block';
-        const tipCanvas = getCachedGpuTipCanvas(brush.size, brush.hardness, foregroundColor, gpuMode, isBlock);
+        const tipCanvas = getCachedGpuTipCanvas(
+          brush.size,
+          brush.hardness,
+          foregroundColor,
+          gpuMode,
+          isBlock,
+          resolved.lockedPixels ? backgroundColor : undefined
+        );
         let origCanvas: HTMLCanvasElement | null = null;
         let stampScratch: HTMLCanvasElement | null = null;
         let baseCanvas: HTMLCanvasElement | null = null;
@@ -3019,6 +3067,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
         }
         gpuStrokeRef.current = {
           kind: gpuMode,
+          lockedPixels: resolved.lockedPixels,
           activeCtx: actCtx,
           tipCanvas,
           origCanvas,
@@ -3756,7 +3805,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     }
   };
 
-  const processBrushSamples = () => {
+  const processBrushSamples = (flushAll = false) => {
     const samples = pendingBrushSamplesRef.current;
     if (samples.length === 0) return;
     const queued = samples.splice(0, samples.length);
@@ -3766,19 +3815,35 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     const origBuf = workingSourceRef.current ?? workBuf;
     const isMask = workingIsMaskRef.current;
     const { x: offX, y: offY } = workingOffsetRef.current;
+    const sliceStartMs = performance.now();
 
     // Coalesce overly dense pointer events from 1000Hz mice to at most 2-3 clean sub-segments per frame
     const condensed =
-      queued.length > 4 && brush.size >= 120
+      queued.length > 3 && brush.size >= 350
         ? [queued[Math.floor(queued.length / 2)], queued[queued.length - 1]]
-        : queued.length > 8
-          ? [queued[Math.floor(queued.length / 3)], queued[Math.floor((queued.length * 2) / 3)], queued[queued.length - 1]]
-          : queued;
+        : queued.length > 4 && brush.size >= 120
+          ? [queued[Math.floor(queued.length / 2)], queued[queued.length - 1]]
+          : queued.length > 8
+            ? [queued[Math.floor(queued.length / 3)], queued[Math.floor((queued.length * 2) / 3)], queued[queued.length - 1]]
+            : queued;
 
     const fgRgbOnce = hexToRgb(foregroundColor);
     const bgRgbOnce = hexToRgb(backgroundColor);
 
-    for (const sample of condensed) {
+    for (let sIdx = 0; sIdx < condensed.length; sIdx++) {
+      if (!flushAll && sIdx > 0 && brush.size >= 350 && !gpuStrokeRef.current && performance.now() - sliceStartMs >= 12) {
+        pendingBrushSamplesRef.current.unshift(...condensed.slice(sIdx));
+        scheduleBrushQueueFlush();
+        break;
+      }
+      const sample = condensed[sIdx];
+      strokeSampleCountRef.current += 1;
+      if (activeStrokeTaskRef.current && strokeSampleCountRef.current % 3 === 0) {
+        activeStrokeTaskRef.current.update({
+          progress: Math.min(95, 10 + strokeSampleCountRef.current * 4),
+          detail: `${strokeSampleCountRef.current} segments (${Math.round(brush.size)}px)`,
+        });
+      }
       const rawSamplePt = { x: sample.x, y: sample.y };
       const stepPt =
         activeTool === 'brush' || activeTool === 'mixer-brush'
@@ -3957,7 +4022,11 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       brushQueueRafRef.current = null;
     }
     if (pendingBrushSamplesRef.current.length > 0) {
-      processBrushSamples();
+      processBrushSamples(true);
+    }
+    if (activeStrokeTaskRef.current) {
+      activeStrokeTaskRef.current.complete(`${strokeSampleCountRef.current} segments`);
+      activeStrokeTaskRef.current = null;
     }
     const mode = dragModeRef.current;
     dragModeRef.current = null;
@@ -4048,6 +4117,14 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
           res.scaleY !== initT.scaleY ||
           res.rotation !== initT.rotation;
         if (changed) {
+          if (transformBoxGroupRef.current) {
+            const cx = cache.initBounds.x + cache.initBounds.width / 2;
+            const cy = cache.initBounds.y + cache.initBounds.height / 2;
+            transformBoxGroupRef.current.setAttribute(
+              'transform',
+              `rotate(${res.rotation} ${cx} ${cy})`
+            );
+          }
           if (mode.handle === 'move' && mode.groupIds && mode.groupInits && mode.groupIds.length > 1) {
             const deltaX = res.x - initT.x;
             const deltaY = res.y - initT.y;

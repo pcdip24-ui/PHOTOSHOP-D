@@ -27,11 +27,13 @@ export interface PickerTypeOption {
 
 export const FILE_FORMAT_PICKER_TYPES: Record<ExportFormat, PickerTypeOption> = {
   psd_d: { description: 'PHOTOSHOP D Project (*.PSD_D)', accept: { 'application/json': ['.psd_d'] } },
+  psdl: { description: 'PHOTOSHOP D Tiled Large Project (*.PSDL)', accept: { 'application/octet-stream': ['.psdl'] } },
   psd: { description: 'Photoshop (*.PSD)', accept: { 'image/vnd.adobe.photoshop': ['.psd'] } },
   png: { description: 'PNG (*.PNG)', accept: { 'image/png': ['.png'] } },
   jpg: { description: 'JPEG (*.JPG;*.JPEG)', accept: { 'image/jpeg': ['.jpg', '.jpeg'] } },
   webp: { description: 'WebP (*.WEBP)', accept: { 'image/webp': ['.webp'] } },
   tiff: { description: 'TIFF (*.TIF;*.TIFF)', accept: { 'image/tiff': ['.tiff', '.tif'] } },
+  bigtiff: { description: 'BigTIFF 64-bit Large Image (*.BTF;*.TIF)', accept: { 'image/tiff': ['.btf', '.tiff', '.tif'] } },
   bmp: { description: 'BMP (*.BMP)', accept: { 'image/bmp': ['.bmp'] } },
   svg: { description: 'SVG (*.SVG)', accept: { 'image/svg+xml': ['.svg'] } },
   pdf: { description: 'Photoshop PDF (*.PDF)', accept: { 'application/pdf': ['.pdf'] } },
@@ -43,13 +45,14 @@ const OPEN_PICKER_TYPES: PickerTypeOption[] = [
     description: 'Images & Photoshop Projects',
     accept: {
       'application/json': ['.psd_d'],
+      'application/octet-stream': ['.psdl', '.btf'],
       'image/vnd.adobe.photoshop': ['.psd'],
       'image/png': ['.png'],
       'image/jpeg': ['.jpg', '.jpeg'],
       'image/webp': ['.webp'],
       'image/gif': ['.gif'],
       'image/bmp': ['.bmp'],
-      'image/tiff': ['.tif', '.tiff'],
+      'image/tiff': ['.tif', '.tiff', '.btf'],
       'image/svg+xml': ['.svg'],
       'application/pdf': ['.pdf'],
     },
@@ -64,6 +67,8 @@ export function inferFormatFromFileName(fileName: string): ExportFormat | null {
   switch (ext) {
     case 'psd_d':
       return 'psd_d';
+    case 'psdl':
+      return 'psdl';
     case 'psd':
       return 'psd';
     case 'png':
@@ -75,6 +80,9 @@ export function inferFormatFromFileName(fileName: string): ExportFormat | null {
       return 'webp';
     case 'bmp':
       return 'bmp';
+    case 'btf':
+    case 'bigtiff':
+      return 'bigtiff';
     case 'tif':
     case 'tiff':
       return 'tiff';

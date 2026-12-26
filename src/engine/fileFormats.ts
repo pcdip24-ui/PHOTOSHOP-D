@@ -2,6 +2,14 @@ import { readPsd, writePsd, Layer as PsdLayer } from 'ag-psd';
 import { jsPDF } from 'jspdf';
 import { DocumentState, Layer, PixelBuffer } from './types';
 import { createPixelBuffer, defaultTransform, renderDocumentToCanvas } from './compositor';
+import {
+  decodeBigTiffWithLayersFromBlob,
+  encodeBigTiff,
+  exportTiledProjectToBlob,
+  isBigTiffBytes,
+} from './largeFileSystem';
+import { hasActiveLayerStyles } from './layerStyles';
+import { backgroundTaskManager } from './taskManager';
 
 export interface PsdImportReport {
   document: DocumentState;
@@ -266,7 +274,7 @@ export function decodeTIFFWithLayers(
               const raw = decodeUtf8Bytes(bytes.subarray(dataOff, dataOff + cnt));
               if (raw.startsWith(LAYERED_MAGIC)) {
                 const doc = deserializeNativeProject(raw.slice(LAYERED_MAGIC.length));
-                const baseName = fileName.replace(/\.(tiff?|psd|pdf|psd_d)$/i, '') || doc.name;
+                const baseName = fileName.replace(/\.(tiff?|btf|psd|pdf|psd_d|psdl)$/i, '') || doc.name;
                 return { document: { ...doc, name: baseName, dirty: false }, pixels: null };
               }
             }
@@ -278,6 +286,20 @@ export function decodeTIFFWithLayers(
     }
   }
   return { document: null, pixels: decodeTIFF(bytes) };
+}
+
+export async function decodeTiffOrBigTiffFromBlob(
+  blob: Blob,
+  fileName = 'image.tiff'
+): Promise<{ document: DocumentState | null; pixels: PixelBuffer | null; isBigTiff: boolean; warnings: string[] }> {
+  const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+  if (isBigTiffBytes(head)) {
+    const res = await decodeBigTiffWithLayersFromBlob(blob, fileName);
+    return { document: res.document, pixels: res.pixels, isBigTiff: true, warnings: res.warnings };
+  }
+  const allBytes = new Uint8Array(await blob.arrayBuffer());
+  const decoded = decodeTIFFWithLayers(allBytes, fileName);
+  return { ...decoded, isBigTiff: false, warnings: [] };
 }
 
 // Serialize native PHOTOSHOP D (.psd_d) project JSON with base64 pixel/mask buffers
@@ -746,17 +768,72 @@ export type ExportFormat =
   | 'webp'
   | 'bmp'
   | 'tiff'
+  | 'bigtiff'
   | 'svg'
   | 'pdf'
   | 'pdf-unmerged'
   | 'psd'
-  | 'psd_d';
+  | 'psd_d'
+  | 'psdl';
 
 export interface ExportOptions {
   quality?: number;
   includeLayers?: boolean;
   includeAlpha?: boolean;
   separatePdfPages?: boolean;
+}
+
+/**
+ * Inspect a DocumentState against a chosen export format and surface honest, non-silent
+ * compatibility warnings whenever layers, effects, masks, adjustments, or paths cannot be saved natively.
+ */
+export function getExportCompatibilityWarnings(
+  doc: DocumentState,
+  format: ExportFormat,
+  includeLayers = true
+): string[] {
+  const warnings: string[] = [];
+  const hasMultipleLayers = doc.layers.length > 1;
+  const hasEffects = doc.layers.some((l) => hasActiveLayerStyles(l.styles));
+  const hasMasks = doc.layers.some((l) => Boolean(l.mask || (l.vectorMask && l.vectorMask.length > 0)));
+  const hasAdjustments = doc.layers.some((l) => l.type === 'adjustment');
+  const hasTextOrShape = doc.layers.some((l) => l.type === 'text' || l.type === 'shape');
+
+  if (format === 'jpg') {
+    const lostParts: string[] = [];
+    if (hasMultipleLayers) lostParts.push('layers');
+    if (hasMasks) lostParts.push('masks');
+    if (hasEffects) lostParts.push('layer effects');
+    if (hasAdjustments) lostParts.push('adjustments');
+    if (hasTextOrShape) lostParts.push('editable text/shapes');
+    const detail = lostParts.length > 0 ? ` Unsupported ${lostParts.join(', ')} will be flattened (use .psdl or .psd_d to preserve them).` : '';
+    warnings.push(`JPEG flattens all layers, discards transparency/alpha, and applies lossy compression.${detail}`);
+  } else if (format === 'png' || format === 'webp' || format === 'bmp') {
+    if (hasMultipleLayers || hasEffects || hasMasks || hasAdjustments) {
+      warnings.push(
+        `${format.toUpperCase()} is a flat single-image format: layers, masks, effects, and adjustments will be flattened into one composite (use .psdl, .psd_d, or Layered TIFF/BigTIFF to preserve editing data).`
+      );
+    }
+  } else if (format === 'psd') {
+    if (hasAdjustments || hasMasks) {
+      warnings.push(
+        'Standard PSD export rasterizes live adjustments/masks into compatible layer pixels; full PHOTOSHOP D state is also embedded in XMP metadata.'
+      );
+    }
+    if (doc.width * doc.height * 4 > 1.8e9) {
+      warnings.push('Standard PSD has a 2GB binary limit; for multi-GB files prefer .psdl Tiled Project or BigTIFF.');
+    }
+  } else if (format === 'tiff' && !includeLayers && (hasMultipleLayers || hasEffects)) {
+    warnings.push('Layers checkbox is unchecked: TIFF will save a flattened composite without editable layers.');
+  } else if (format === 'svg' && doc.layers.some((l) => hasActiveLayerStyles(l.styles))) {
+    warnings.push('SVG export flattens pixel-shader layer effects onto rasterized fallbacks.');
+  } else if (format === 'tiff' && doc.width * doc.height * 4 > 2.5e9) {
+    warnings.push('Classic 32-bit TIFF is limited to 4GB; switch to BigTIFF (.btf) for huge 64-bit datasets.');
+  }
+  if ((format === 'pdf' || format === 'pdf-unmerged') && hasEffects && !hasTextOrShape) {
+    // effects rasterized crisply inside PDF layer images
+  }
+  return warnings;
 }
 
 function mapBlendModeToPsd(mode: Layer['blendMode']): PsdLayer['blendMode'] {
@@ -966,71 +1043,100 @@ export async function exportDocumentAsBlob(
   doc: DocumentState,
   format: ExportFormat,
   qualityOrOptions: number | ExportOptions = 0.92
-): Promise<{ blob: Blob; extension: string }> {
+): Promise<{ blob: Blob; extension: string; warnings: string[] }> {
   const opts: ExportOptions =
     typeof qualityOrOptions === 'number' ? { quality: qualityOrOptions } : qualityOrOptions;
   const quality = opts.quality ?? 0.92;
   const includeLayers = opts.includeLayers ?? true;
   const includeAlpha = opts.includeAlpha ?? true;
+  const warnings = getExportCompatibilityWarnings(doc, format, includeLayers);
 
-  if (format === 'psd_d') {
-    const json = serializeNativeProject(doc);
-    return { blob: new Blob([json], { type: 'application/json' }), extension: 'psd_d' };
-  }
-  if (format === 'svg') {
-    return { blob: new Blob([exportDocumentToSvg(doc)], { type: 'image/svg+xml' }), extension: 'svg' };
-  }
-  if (format === 'pdf') {
-    return {
-      blob: exportDocumentToPdfBlob(doc, { unmerged: includeLayers, embedLayers: includeLayers, quality }),
-      extension: 'pdf',
-    };
-  }
-  if (format === 'pdf-unmerged') {
-    return {
-      blob: exportDocumentToPdfBlob(doc, {
+  const task = backgroundTaskManager.startTask('export', `Exporting ${doc.name} (${format.toUpperCase()})`, {
+    cancellable: true,
+  });
+
+  try {
+    if (format === 'psdl') {
+      const { blob } = await exportTiledProjectToBlob(doc, { taskHandle: task });
+      task.complete(`Exported ${doc.layers.length} tiled layers`);
+      return { blob, extension: 'psdl', warnings };
+    }
+    if (format === 'psd_d') {
+      const json = serializeNativeProject(doc);
+      task.complete('Native project serialized');
+      return { blob: new Blob([json], { type: 'application/json' }), extension: 'psd_d', warnings };
+    }
+    if (format === 'svg') {
+      const svg = exportDocumentToSvg(doc);
+      task.complete('Vector SVG generated');
+      return { blob: new Blob([svg], { type: 'image/svg+xml' }), extension: 'svg', warnings };
+    }
+    if (format === 'pdf') {
+      const blob = exportDocumentToPdfBlob(doc, { unmerged: includeLayers, embedLayers: includeLayers, quality });
+      task.complete('PDF exported');
+      return { blob, extension: 'pdf', warnings };
+    }
+    if (format === 'pdf-unmerged') {
+      const blob = exportDocumentToPdfBlob(doc, {
         unmerged: includeLayers,
         embedLayers: includeLayers,
         separatePages: Boolean(opts.separatePdfPages),
         quality,
-      }),
-      extension: 'pdf',
-    };
-  }
-  if (format === 'psd') {
-    const bytes = exportDocumentToPsd(doc, includeLayers);
-    return { blob: new Blob([new Uint8Array(bytes)], { type: 'application/octet-stream' }), extension: 'psd' };
-  }
+      });
+      task.complete('Unmerged PDF exported');
+      return { blob, extension: 'pdf', warnings };
+    }
+    if (format === 'psd') {
+      const bytes = exportDocumentToPsd(doc, includeLayers);
+      task.complete('PSD binary packaged');
+      return { blob: new Blob([new Uint8Array(bytes)], { type: 'application/octet-stream' }), extension: 'psd', warnings };
+    }
 
-  const canvas = document.createElement('canvas');
-  renderDocumentToCanvas(doc, canvas);
-  const ctx = canvas.getContext('2d')!;
-  if (!includeAlpha || format === 'jpg') {
-    ctx.save();
-    ctx.globalCompositeOperation = 'destination-over';
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, doc.width, doc.height);
-    ctx.restore();
-  }
-  const imgData = ctx.getImageData(0, 0, doc.width, doc.height);
+    const canvas = document.createElement('canvas');
+    renderDocumentToCanvas(doc, canvas);
+    const ctx = canvas.getContext('2d')!;
+    if (!includeAlpha || format === 'jpg') {
+      ctx.save();
+      ctx.globalCompositeOperation = 'destination-over';
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, doc.width, doc.height);
+      ctx.restore();
+    }
+    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
 
-  if (format === 'bmp') {
-    const bmp = encodeBMP({ width: doc.width, height: doc.height, data: imgData.data });
-    return { blob: new Blob([new Uint8Array(bmp)], { type: 'image/bmp' }), extension: 'bmp' };
-  }
-  if (format === 'tiff') {
-    const embeddedJson = includeLayers ? serializeDocumentInternal(doc, false) : undefined;
-    const tiff = encodeTIFF({ width: doc.width, height: doc.height, data: imgData.data }, embeddedJson);
-    return { blob: new Blob([new Uint8Array(tiff)], { type: 'image/tiff' }), extension: 'tiff' };
-  }
+    if (format === 'bmp') {
+      const bmp = encodeBMP({ width: canvas.width, height: canvas.height, data: imgData.data });
+      task.complete('BMP exported');
+      return { blob: new Blob([new Uint8Array(bmp)], { type: 'image/bmp' }), extension: 'bmp', warnings };
+    }
+    if (format === 'bigtiff') {
+      const embeddedJson = includeLayers ? serializeDocumentInternal(doc, false) : undefined;
+      const btf = encodeBigTiff(
+        { width: canvas.width, height: canvas.height, data: imgData.data },
+        { tileSize: 256, embeddedLayersJson: embeddedJson }
+      );
+      task.complete('BigTIFF (64-bit tiled) exported');
+      return { blob: new Blob([new Uint8Array(btf)], { type: 'image/tiff' }), extension: 'btf', warnings };
+    }
+    if (format === 'tiff') {
+      const embeddedJson = includeLayers ? serializeDocumentInternal(doc, false) : undefined;
+      const tiff = encodeTIFF({ width: canvas.width, height: canvas.height, data: imgData.data }, embeddedJson);
+      task.complete('TIFF exported');
+      return { blob: new Blob([new Uint8Array(tiff)], { type: 'image/tiff' }), extension: 'tiff', warnings };
+    }
 
-  const mime = format === 'jpg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png';
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (b) => (b ? resolve(b) : reject(new Error('Canvas export failed'))),
-      mime,
-      quality
-    );
-  });
-  return { blob, extension: format };
+    const mime = format === 'jpg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png';
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('Canvas export failed'))),
+        mime,
+        quality
+      );
+    });
+    task.complete(`${format.toUpperCase()} exported`);
+    return { blob, extension: format, warnings };
+  } catch (err) {
+    task.fail(err instanceof Error ? err.message : 'Export failed');
+    throw err;
+  }
 }

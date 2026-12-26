@@ -109,6 +109,9 @@ interface CachedLayerCanvasEntry {
   canvas: HTMLCanvasElement;
   drawOffsetX: number;
   drawOffsetY: number;
+  boxScale: number;
+  docBoxW: number;
+  docBoxH: number;
   translateCached: boolean;
   bytes: number;
   lastUsed: number;
@@ -688,6 +691,60 @@ function drawShapeOnContext(ctx: CanvasRenderingContext2D, shape: ShapeData): vo
 
 let textWarpScratchCanvas: HTMLCanvasElement | null = null;
 
+const _indicViramaOrJoinRe = /[\u09CD\u094D\u09BC\u200D]/;
+const _indicDependentMarkRe = /[\u0981-\u0983\u09BC\u09BE-\u09CD\u09D7\u09E2\u09E3\u0900-\u0903\u093A-\u094F\u0951-\u0957\u0962\u0963\u200C\u200D\uFE00-\uFE0F]/;
+const _graphemeSegmenter =
+  typeof Intl !== 'undefined' && typeof (Intl as unknown as { Segmenter?: unknown }).Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
+/**
+ * Segment text into visually indivisible shaped clusters (graphemes + Indic virama conjuncts
+ * such as Bengali ক্ষ, প্র, ক্র, স্ত্র and Devanagari क्ष, त्र, ज्ञ) so tracking/vertical/path
+ * never splits a conjunct ligature or vowel sign.
+ */
+export function segmentShapedClusters(text: string): string[] {
+  if (!text) return [];
+  const rawGraphemes = _graphemeSegmenter
+    ? Array.from(_graphemeSegmenter.segment(text), (s) => s.segment)
+    : Array.from(text);
+  const clusters: string[] = [];
+  for (let i = 0; i < rawGraphemes.length; i++) {
+    const g = rawGraphemes[i];
+    if (clusters.length > 0) {
+      const prev = clusters[clusters.length - 1];
+      const prevEndsWithVirama = _indicViramaOrJoinRe.test(prev[prev.length - 1] ?? '');
+      const startsWithMark = _indicDependentMarkRe.test(g[0] ?? '');
+      if (prevEndsWithVirama || startsWithMark) {
+        clusters[clusters.length - 1] = prev + g;
+        continue;
+      }
+    }
+    clusters.push(g);
+  }
+  return clusters;
+}
+
+function measureFormattedTextWidth(ctx: CanvasRenderingContext2D, line: string, charGap: number, opticalKerning: boolean, fontSize: number): number {
+  if (charGap === 0 && !opticalKerning) {
+    return ctx.measureText(line).width;
+  }
+  const chs = segmentShapedClusters(line);
+  if (chs.length === 0) return 0;
+  const getShift = (prev: string, cur: string): number => {
+    if (!opticalKerning) return 0;
+    const tightPairs = ['AV', 'AW', 'AY', 'AT', 'VA', 'WA', 'YA', 'TA', 'To', 'Tr', 'LT', 'LV', 'LY', 'P.', 'F.', 'T.'];
+    return tightPairs.includes(prev + cur) ? -fontSize * 0.055 : 0;
+  };
+  let total = 0;
+  for (let idx = 0; idx < chs.length; idx++) {
+    const c = chs[idx];
+    total += ctx.measureText(c).width + getShift(idx > 0 ? chs[idx - 1] : '', c);
+    if (idx < chs.length - 1) total += charGap;
+  }
+  return Math.max(0, total);
+}
+
 function renderUnwarpedTextInternal(
   ctx: CanvasRenderingContext2D,
   textData: TextData
@@ -739,7 +796,7 @@ function renderUnwarpedTextInternal(
   if (gradientEnabled && gradientColor2) {
     const gradH =
       orientation === 'vertical'
-        ? Math.max(fontSize, Math.max(1, ...lines.map((ln) => ln.length)) * (fontSize * 1.08 + letterSpacing))
+        ? Math.max(fontSize, Math.max(1, ...lines.map((ln) => segmentShapedClusters(ln).length)) * (fontSize * 1.08 + letterSpacing))
         : Math.max(fontSize, lines.length * stepY);
     const grad = ctx.createLinearGradient(0, -baselineShift, 0, gradH - baselineShift);
     grad.addColorStop(0, color);
@@ -756,7 +813,7 @@ function renderUnwarpedTextInternal(
     const colStep = fontSize * 1.25;
     lines.forEach((line, colIdx) => {
       const colX = colIdx * colStep;
-      const chars = Array.from(line);
+      const chars = segmentShapedClusters(line);
       let cursorY = 0;
       chars.forEach((ch) => {
         ctx.save();
@@ -801,21 +858,11 @@ function renderUnwarpedTextInternal(
     ctx.imageSmoothingEnabled = false;
   } else {
     ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = aaMode === 'sharp' ? 'medium' : 'high';
+    ctx.imageSmoothingQuality = aaMode === 'sharp' || aaMode === 'crisp' ? 'medium' : 'high';
   }
 
   // Precompute max line width when justifying multi-line paragraphs
-  const lineNaturalWidths = lines.map((ln) => {
-    if (charGap !== 0 || opticalKerning) {
-      const chs = Array.from(ln);
-      return Math.max(
-        0,
-        chs.reduce((acc, c, idx) => acc + ctx.measureText(c).width + charGap + getOpticalPairShift(idx > 0 ? chs[idx - 1] : '', c), 0) -
-          (chs.length > 0 ? charGap : 0)
-      );
-    }
-    return ctx.measureText(ln).width;
-  });
+  const lineNaturalWidths = lines.map((ln) => measureFormattedTextWidth(ctx, ln, charGap, opticalKerning, fontSize));
   const justifyBoxWidth = Math.max(0, ...lineNaturalWidths);
 
   lines.forEach((line, lineIdx) => {
@@ -850,8 +897,9 @@ function renderUnwarpedTextInternal(
         cursorX += wordWidths[wIdx] + extraSpace;
       });
       lineW = justifyBoxWidth;
-    } else if (charGap !== 0 || opticalKerning || aaMode === 'strong' || aaMode === 'crisp') {
-      const chars = Array.from(line);
+    } else if (charGap !== 0 || opticalKerning) {
+      // Shape by extended grapheme + Indic virama conjunct clusters so ligatures remain connected
+      const chars = segmentShapedClusters(line);
       let cursorX = indentOffset + (align === 'center' ? -lineW / 2 : align === 'right' ? -lineW : 0);
       chars.forEach((ch, idx) => {
         const prev = idx > 0 ? chars[idx - 1] : '';
@@ -874,9 +922,15 @@ function renderUnwarpedTextInternal(
         cursorX += w + charGap;
       });
     } else {
+      // Always render the whole line in a single fillText call so HarfBuzz shapes Bengali/Hindi conjuncts, matras & reph cleanly
       if (outlineWidth && outlineWidth > 0 && outlineColor) {
         ctx.strokeStyle = outlineColor;
         ctx.lineWidth = outlineWidth;
+        ctx.strokeText(line, indentOffset, baseY);
+      }
+      if (aaMode === 'strong' && (!outlineWidth || outlineWidth === 0)) {
+        ctx.strokeStyle = fillStyle;
+        ctx.lineWidth = Math.max(0.4, fontSize * 0.018);
         ctx.strokeText(line, indentOffset, baseY);
       }
       ctx.fillText(line, indentOffset, baseY);
@@ -907,7 +961,7 @@ function measureLocalTextRect(ctx: CanvasRenderingContext2D, textData: TextData)
 
   if (textData.orientation === 'vertical') {
     const colStep = textData.fontSize * 1.25;
-    const maxChars = Math.max(1, ...lines.map((ln) => Array.from(ln).length));
+    const maxChars = Math.max(1, ...lines.map((ln) => segmentShapedClusters(ln).length));
     const w = Math.max(textData.fontSize * 1.2, lines.length * colStep) * hScale;
     const h = Math.max(textData.fontSize * 1.2, maxChars * (textData.fontSize * 1.05 + textData.letterSpacing)) * vScale;
     ctx.restore();
@@ -916,15 +970,10 @@ function measureLocalTextRect(ctx: CanvasRenderingContext2D, textData: TextData)
 
   const kerningPx = ((textData.kerning ?? 0) / 1000) * textData.fontSize;
   const charGap = textData.letterSpacing + kerningPx;
+  const opticalKerning = textData.kerningMode === 'optical';
   let maxLineW = 0;
   for (const line of lines) {
-    let w = 0;
-    if (charGap !== 0) {
-      const chars = Array.from(line);
-      w = Math.max(0, chars.reduce((acc, c) => acc + ctx.measureText(c).width + charGap, 0) - (chars.length > 0 ? charGap : 0));
-    } else {
-      w = ctx.measureText(line).width;
-    }
+    const w = measureFormattedTextWidth(ctx, line, charGap, opticalKerning, textData.fontSize);
     if (w > maxLineW) maxLineW = w;
   }
   ctx.restore();
@@ -994,7 +1043,8 @@ export function drawTextOnContext(
 
         const hScale = Math.max(0.2, scaleX / 100);
         const vScale = Math.max(0.2, scaleY / 100);
-        const charWidths = Array.from(flat).map((ch) => ctx.measureText(ch).width * hScale + letterSpacing);
+        const flatSegments = segmentShapedClusters(flat);
+        const charWidths = flatSegments.map((ch) => ctx.measureText(ch).width * hScale + letterSpacing);
         const totalTextLen = charWidths.reduce((a, b) => a + b, 0);
         let cursorDist =
           textData.align === 'center'
@@ -1004,7 +1054,7 @@ export function drawTextOnContext(
             : 0;
 
         let sIdx = 0;
-        Array.from(flat).forEach((ch, idx) => {
+        flatSegments.forEach((ch, idx) => {
           const cw = charWidths[idx];
           const midDist = cursorDist + cw * 0.5;
           if (midDist <= totalPathLen) {
@@ -1565,7 +1615,7 @@ export function renderLayerThumbnail(layer: Layer, docWidth: number, docHeight: 
 function computeUntranslatedLayerCanvasBox(
   measureCtx: CanvasRenderingContext2D,
   layer: Layer
-): { left: number; top: number; width: number; height: number } | null {
+): { left: number; top: number; width: number; height: number; boxScale: number } | null {
   let localX = 0;
   let localY = 0;
   let localW = 0;
@@ -1575,50 +1625,23 @@ function computeUntranslatedLayerCanvasBox(
 
   if (layer.type === 'text' && layer.text) {
     const t = layer.text;
-    const formatted = formatTextForRender(t.text, t);
-    const lines = formatted.split('\n');
+    const baseRect = measureLocalTextRect(measureCtx, t);
     const hScale = Math.max(0.2, (t.scaleX ?? 100) / 100);
     const vScale = Math.max(0.2, (t.scaleY ?? 100) / 100);
-    const bs = t.baselineShift ?? 0;
+    const firstIndent = t.firstLineIndent ?? 0;
+    const outlinePad = Math.max(0, (t.outlineWidth ?? 0) * 1.2);
+    const shadowPad = Math.max(
+      Math.abs(t.shadowOffsetX ?? 0) + (t.shadowBlur ?? 0) * 1.5,
+      Math.abs(t.shadowOffsetY ?? 0) + (t.shadowBlur ?? 0) * 1.5
+    );
+    const glyphPadX = Math.max(16, t.fontSize * 0.35 * hScale, outlinePad, shadowPad);
+    const glyphPadTop = Math.max(12, t.fontSize * 0.25 * vScale, outlinePad, shadowPad);
+    const glyphPadBottom = Math.max(20, t.fontSize * 0.45 * vScale, outlinePad, shadowPad);
 
-    measureCtx.save();
-    measureCtx.font = buildFontString(t);
-    if (t.orientation === 'vertical') {
-      const colStep = t.fontSize * 1.25;
-      const maxChars = Math.max(1, ...lines.map((ln) => Array.from(ln).length));
-      localW = Math.max(t.fontSize * 1.4, lines.length * colStep) * hScale;
-      localH = Math.max(t.fontSize * 1.4, maxChars * (t.fontSize * 1.08 + Math.max(0, t.letterSpacing))) * vScale;
-      localX = 0;
-      localY = -bs;
-    } else {
-      const charGap = t.letterSpacing + ((t.kerning ?? 0) / 1000) * t.fontSize;
-      let maxLineW = 0;
-      for (const line of lines) {
-        let w = 0;
-        if (charGap !== 0) {
-          const chars = Array.from(line);
-          w = Math.max(
-            0,
-            chars.reduce((acc, c) => acc + measureCtx.measureText(c).width + charGap, 0) -
-              (chars.length > 0 ? Math.max(0, charGap) : 0)
-          );
-        } else {
-          w = measureCtx.measureText(line).width;
-        }
-        if (w > maxLineW) maxLineW = w;
-      }
-      const pBefore = t.paragraphSpacingBefore ?? 0;
-      const pAfter = t.paragraphSpacingAfter ?? 0;
-      const indent = Math.max(0, t.firstLineIndent ?? 0);
-      localW = Math.max(32, (maxLineW + indent) * hScale);
-      localH = Math.max(
-        t.fontSize * 1.5,
-        (pBefore + lines.length * (t.fontSize * t.lineHeight + pAfter) + t.fontSize * 0.4) * vScale
-      );
-      localX = t.align === 'center' ? -localW / 2 : t.align === 'right' ? -localW : Math.min(0, t.firstLineIndent ?? 0);
-      localY = -bs;
-    }
-    measureCtx.restore();
+    localX = baseRect.x + Math.min(0, firstIndent * hScale) - glyphPadX;
+    localY = baseRect.y - glyphPadTop;
+    localW = Math.max(32, baseRect.width + Math.abs(firstIndent * hScale)) + glyphPadX * 2;
+    localH = Math.max(t.fontSize * 1.5, baseRect.height) + glyphPadTop + glyphPadBottom;
 
     // Extra envelope margin for warp distortion (Flag/Arc/Bulge/Wave/Fish/Twist)
     if ((t.warp && t.warp !== 'none') || Math.abs(t.warpH ?? 0) > 0.5 || Math.abs(t.warpV ?? 0) > 0.5) {
@@ -1702,8 +1725,10 @@ function computeUntranslatedLayerCanvasBox(
   const top = Math.floor(minTY - pad);
   const width = Math.ceil(maxTX - minTX + pad * 2);
   const height = Math.ceil(maxTY - minTY + pad * 2);
-  if (width <= 0 || height <= 0 || width > 4096 || height > 4096) return null;
-  return { left, top, width, height };
+  if (width <= 0 || height <= 0) return null;
+  const maxDim = Math.max(width, height);
+  const boxScale = maxDim > 3600 ? 3600 / maxDim : 1;
+  return { left, top, width, height, boxScale };
 }
 
 // Render full document onto a target HTMLCanvasElement with zero redundant allocations
@@ -1913,13 +1938,15 @@ export function renderDocumentToCanvas(
     if (canUseLayerCache) {
       const pathSig = layer.text?.pathId && doc.paths ? getObjectIdentityId(doc.paths) : 0;
       const vmSig = hasVectorMask ? `${getObjectIdentityId(layer.vectorMask)}:${layer.vectorMaskFeather ?? 0}:${Boolean(layer.vectorMaskInverted)}` : '0';
-      const posSig = useTranslateCache ? 'rel' : `${width}x${height}|${layer.transform.x},${layer.transform.y}`;
+      const posSig = useTranslateCache ? `rel:${tightBox?.boxScale.toFixed(4) ?? 1}` : `${width}x${height}@${outW}x${outH}|${layer.transform.x},${layer.transform.y}`;
       layerSig = `${posSig}|${layer.type}|pv:${pixVer}:${Boolean(layer.pixels)}|mv:${maskVer}:${layer.maskEnabled !== false}|vm:${vmSig}|cv:${clipVer}:${clipBase?.id ?? ''}|fo:${layer.fillOpacity}|t:${layer.transform.scaleX},${layer.transform.scaleY},${layer.transform.rotation},${layer.transform.skewX},${layer.transform.skewY},${layer.transform.flipH},${layer.transform.flipV}|st:${useFullStyles ? getObjectIdentityId(layer.styles) : 0}|tx:${getObjectIdentityId(layer.text)}:${pathSig}|sh:${getObjectIdentityId(layer.shape)}|fl:${getObjectIdentityId(layer.fill)}`;
     }
 
     let sourceToDraw: HTMLCanvasElement;
     let drawX = 0;
     let drawY = 0;
+    let drawW = width;
+    let drawH = height;
     const cachedEntry = canUseLayerCache ? styledLayerCanvasCache.get(layer.id) : undefined;
     if (cachedEntry && cachedEntry.sig === layerSig) {
       cachedEntry.lastUsed = styledCacheTick++;
@@ -1927,13 +1954,25 @@ export function renderDocumentToCanvas(
       if (cachedEntry.translateCached) {
         drawX = layer.transform.x + cachedEntry.drawOffsetX;
         drawY = layer.transform.y + cachedEntry.drawOffsetY;
+        drawW = cachedEntry.docBoxW;
+        drawH = cachedEntry.docBoxH;
+      } else {
+        drawX = 0;
+        drawY = 0;
+        drawW = width;
+        drawH = height;
       }
     } else {
-      const bufW = useTranslateCache && tightBox ? tightBox.width : Math.min(4096, outW);
-      const bufH = useTranslateCache && tightBox ? tightBox.height : Math.min(4096, outH);
+      const boxScale = useTranslateCache && tightBox ? tightBox.boxScale : 1;
+      const docBoxW = useTranslateCache && tightBox ? tightBox.width : width;
+      const docBoxH = useTranslateCache && tightBox ? tightBox.height : height;
+      const bufW = useTranslateCache && tightBox ? Math.max(1, Math.round(tightBox.width * boxScale)) : Math.min(4096, outW);
+      const bufH = useTranslateCache && tightBox ? Math.max(1, Math.round(tightBox.height * boxScale)) : Math.min(4096, outH);
       const offX = useTranslateCache && tightBox ? tightBox.left : 0;
       const offY = useTranslateCache && tightBox ? tightBox.top : 0;
       const renderTransform = useTranslateCache ? { ...layer.transform, x: 0, y: 0 } : layer.transform;
+      const renderScaleX = useTranslateCache ? boxScale : bufW / Math.max(1, width);
+      const renderScaleY = useTranslateCache ? boxScale : bufH / Math.max(1, height);
 
       const targetLayerCanvas = canUseLayerCache
         ? (() => {
@@ -1948,10 +1987,11 @@ export function renderDocumentToCanvas(
       tCtx.imageSmoothingQuality = options.imageSmoothingQuality ?? 'high';
       tCtx.clearRect(0, 0, bufW, bufH);
       tCtx.save();
+      if (renderScaleX !== 1 || renderScaleY !== 1) {
+        tCtx.scale(renderScaleX, renderScaleY);
+      }
       if (useTranslateCache) {
         tCtx.translate(-offX, -offY);
-      } else if (effScaleX !== 1 || effScaleY !== 1) {
-        tCtx.scale(effScaleX, effScaleY);
       }
 
       if (layer.type === 'fill' && layer.fill) {
@@ -1989,13 +2029,13 @@ export function renderDocumentToCanvas(
 
       if (useFullStyles) {
         const lImg = tCtx.getImageData(0, 0, bufW, bufH);
-        const underlyingImg = needsUnderlying ? mainCtx.getImageData(0, 0, width, height) : undefined;
+        const underlyingImg = needsUnderlying ? mainCtx.getImageData(0, 0, outW, outH) : undefined;
         const styled = applyLayerStylesToBuffer(
           { width: bufW, height: bufH, data: lImg.data },
           layer.styles,
           {
             fillOpacity: layer.fillOpacity,
-            underlyingBuf: underlyingImg ? { width, height, data: underlyingImg.data } : undefined,
+            underlyingBuf: underlyingImg ? { width: outW, height: outH, data: underlyingImg.data } : undefined,
             layerMask: layer.mask,
             layerMaskEnabled: layer.maskEnabled,
           }
@@ -2014,6 +2054,9 @@ export function renderDocumentToCanvas(
         tCtx.save();
         tCtx.globalAlpha = 1;
         tCtx.globalCompositeOperation = 'destination-in';
+        if (renderScaleX !== 1 || renderScaleY !== 1) {
+          tCtx.scale(renderScaleX, renderScaleY);
+        }
         if (useTranslateCache) {
           tCtx.translate(-offX, -offY);
         }
@@ -2028,6 +2071,9 @@ export function renderDocumentToCanvas(
           canvas: targetLayerCanvas,
           drawOffsetX: offX,
           drawOffsetY: offY,
+          boxScale,
+          docBoxW,
+          docBoxH,
           translateCached: useTranslateCache,
           bytes: bufW * bufH * 4,
           lastUsed: styledCacheTick++,
@@ -2037,6 +2083,13 @@ export function renderDocumentToCanvas(
       if (useTranslateCache) {
         drawX = layer.transform.x + offX;
         drawY = layer.transform.y + offY;
+        drawW = docBoxW;
+        drawH = docBoxH;
+      } else {
+        drawX = 0;
+        drawY = 0;
+        drawW = width;
+        drawH = height;
       }
     }
 
@@ -2051,7 +2104,7 @@ export function renderDocumentToCanvas(
       : (layer.opacity / 100) * (layer.fillOpacity / 100) * parentOpacity;
     mainCtx.globalAlpha = Math.max(0, Math.min(1, effectiveLayerOpacity));
     mainCtx.globalCompositeOperation = mapBlendMode(layer.blendMode);
-    mainCtx.drawImage(sourceToDraw, drawX, drawY);
+    mainCtx.drawImage(sourceToDraw, drawX, drawY, drawW, drawH);
     mainCtx.restore();
   }
 
@@ -2188,19 +2241,91 @@ export function renderDocumentRegionToCanvas(
       const parent = groupMap.get(layer.parentId);
       if (parent) parentOpacity = parent.opacity / 100;
     }
+    const useFullStyles = hasActiveLayerStyles(layer.styles);
+    const hasRasterMask = Boolean(layer.mask && layer.maskEnabled !== false);
+    const hasVectorMask = Boolean(layer.vectorMask && layer.vectorMask.length >= 3 && layer.vectorMaskEnabled !== false);
+    const clipBase = layer.clippingMask && i > 0 ? layers[i - 1] : null;
+    const canTransCache = canUseTranslationInvariantCache(layer, {
+      hasRasterMask,
+      hasVectorMask,
+      hasClipBase: Boolean(clipBase),
+      needsUnderlying: Boolean(useFullStyles && layer.styles.blendingOptions && (layer.styles.blendingOptions.underlyingMin > 0 || layer.styles.blendingOptions.underlyingMax < 255)),
+    });
+    const tightBox = canTransCache ? computeUntranslatedLayerCanvasBox(ctx, layer) : null;
+    if (canTransCache && tightBox) {
+      const pixVer = layer.pixels ? bufferVersionCache.get(layer.pixels) ?? 0 : -1;
+      const pathSig = layer.text?.pathId && doc.paths ? getObjectIdentityId(doc.paths) : 0;
+      const regSig = `rel:${tightBox.boxScale.toFixed(4)}|${layer.type}|pv:${pixVer}:${Boolean(layer.pixels)}|mv:-1:true|vm:0|cv:-1:|fo:${layer.fillOpacity}|t:${layer.transform.scaleX},${layer.transform.scaleY},${layer.transform.rotation},${layer.transform.skewX},${layer.transform.skewY},${layer.transform.flipH},${layer.transform.flipV}|st:${useFullStyles ? getObjectIdentityId(layer.styles) : 0}|tx:${getObjectIdentityId(layer.text)}:${pathSig}|sh:${getObjectIdentityId(layer.shape)}|fl:${getObjectIdentityId(layer.fill)}`;
+      let cachedStyled = styledLayerCanvasCache.get(layer.id);
+      if ((!cachedStyled || cachedStyled.sig !== regSig) && (useFullStyles || layer.type === 'text' || layer.type === 'shape')) {
+        const boxScale = tightBox.boxScale;
+        const bufW = Math.max(1, Math.round(tightBox.width * boxScale));
+        const bufH = Math.max(1, Math.round(tightBox.height * boxScale));
+        const c = cachedStyled?.canvas ?? document.createElement('canvas');
+        if (c.width !== bufW) c.width = bufW;
+        if (c.height !== bufH) c.height = bufH;
+        const tCtx = c.getContext('2d')!;
+        tCtx.imageSmoothingEnabled = options.imageSmoothingEnabled ?? true;
+        tCtx.imageSmoothingQuality = options.imageSmoothingQuality ?? 'high';
+        tCtx.clearRect(0, 0, bufW, bufH);
+        tCtx.save();
+        if (boxScale !== 1) tCtx.scale(boxScale, boxScale);
+        tCtx.translate(-tightBox.left, -tightBox.top);
+        const relT = { ...layer.transform, x: 0, y: 0 };
+        if ((layer.type === 'pixel' || layer.type === 'smart') && layer.pixels) {
+          applyTransformMatrix(tCtx, relT, layer.pixels.width / 2, layer.pixels.height / 2);
+          tCtx.drawImage(getCachedCanvasForBuffer(layer.pixels), 0, 0);
+        } else if (layer.type === 'shape' && layer.shape) {
+          applyTransformMatrix(tCtx, relT, layer.shape.width / 2, layer.shape.height / 2);
+          drawShapeOnContext(tCtx, layer.shape);
+        } else if (layer.type === 'text' && layer.text) {
+          applyTransformMatrix(tCtx, relT, 0, 0);
+          drawTextOnContext(tCtx, layer.text, doc.paths);
+        }
+        tCtx.restore();
+        if (useFullStyles) {
+          const lImg = tCtx.getImageData(0, 0, bufW, bufH);
+          const styled = applyLayerStylesToBuffer({ width: bufW, height: bufH, data: lImg.data }, layer.styles, {
+            fillOpacity: layer.fillOpacity,
+          });
+          lImg.data.set(styled.data);
+          tCtx.putImageData(lImg, 0, 0);
+        }
+        cachedStyled = {
+          sig: regSig,
+          canvas: c,
+          drawOffsetX: tightBox.left,
+          drawOffsetY: tightBox.top,
+          boxScale,
+          docBoxW: tightBox.width,
+          docBoxH: tightBox.height,
+          translateCached: true,
+          bytes: bufW * bufH * 4,
+          lastUsed: styledCacheTick++,
+        };
+        setStyledCacheEntry(layer.id, cachedStyled);
+      }
+      if (cachedStyled && cachedStyled.sig === regSig && cachedStyled.translateCached && cachedStyled.canvas.width > 0) {
+        cachedStyled.lastUsed = styledCacheTick++;
+        ctx.globalAlpha = Math.max(
+          0,
+          Math.min(1, useFullStyles ? (layer.opacity / 100) * parentOpacity : (layer.opacity / 100) * (layer.fillOpacity / 100) * parentOpacity)
+        );
+        ctx.globalCompositeOperation = mapBlendMode(layer.blendMode);
+        ctx.drawImage(
+          cachedStyled.canvas,
+          layer.transform.x + cachedStyled.drawOffsetX,
+          layer.transform.y + cachedStyled.drawOffsetY,
+          cachedStyled.docBoxW,
+          cachedStyled.docBoxH
+        );
+        ctx.restore();
+        continue;
+      }
+    }
+
     ctx.globalAlpha = Math.max(0, Math.min(1, (layer.opacity / 100) * (layer.fillOpacity / 100) * parentOpacity));
     ctx.globalCompositeOperation = mapBlendMode(layer.blendMode);
-
-    const cachedStyled = styledLayerCanvasCache.get(layer.id);
-    if (cachedStyled && cachedStyled.translateCached && cachedStyled.canvas.width > 0) {
-      ctx.drawImage(
-        cachedStyled.canvas,
-        layer.transform.x + cachedStyled.drawOffsetX,
-        layer.transform.y + cachedStyled.drawOffsetY
-      );
-      ctx.restore();
-      continue;
-    }
 
     if (layer.type === 'fill' && layer.fill) {
       if (layer.fill.kind === 'pattern') {
@@ -2383,31 +2508,22 @@ export function prepareLayerDragCanvases(
   let movingOffsetY = 0;
   let movingBaseScale = 1;
 
-  const existingCached = styledLayerCanvasCache.get(layer.id);
-  if (existingCached && existingCached.translateCached && existingCached.canvas.width > 0 && existingCached.canvas.height > 0) {
-    existingCached.lastUsed = styledCacheTick++;
-    movingCanvas = existingCached.canvas;
-    movingOffsetX = layer.transform.x + existingCached.drawOffsetX;
-    movingOffsetY = layer.transform.y + existingCached.drawOffsetY;
-    movingBaseScale = 1;
+  if (!_dragMovingCanvas) _dragMovingCanvas = document.createElement('canvas');
+  const singleDoc: DocumentState = { ...doc, layers: [layer] };
+  renderDocumentToCanvas(singleDoc, _dragMovingCanvas, {
+    skipColorMode: true,
+    previewScale: pScale,
+    imageSmoothingQuality: pScale < 1 ? 'medium' : 'high',
+  });
+  const cached = styledLayerCanvasCache.get(layer.id);
+  if (cached && cached.translateCached && cached.canvas.width > 0 && cached.canvas.height > 0) {
+    movingCanvas = cached.canvas;
+    movingOffsetX = layer.transform.x + cached.drawOffsetX;
+    movingOffsetY = layer.transform.y + cached.drawOffsetY;
+    movingBaseScale = cached.boxScale || 1;
   } else {
-    if (!_dragMovingCanvas) _dragMovingCanvas = document.createElement('canvas');
-    const singleDoc: DocumentState = { ...doc, layers: [layer] };
-    renderDocumentToCanvas(singleDoc, _dragMovingCanvas, {
-      skipColorMode: true,
-      previewScale: pScale,
-      imageSmoothingQuality: pScale < 1 ? 'medium' : 'high',
-    });
-    const cached = styledLayerCanvasCache.get(layer.id);
-    if (cached && cached.translateCached) {
-      movingCanvas = cached.canvas;
-      movingOffsetX = layer.transform.x + cached.drawOffsetX;
-      movingOffsetY = layer.transform.y + cached.drawOffsetY;
-      movingBaseScale = 1;
-    } else {
-      movingCanvas = _dragMovingCanvas;
-      movingBaseScale = pScale;
-    }
+    movingCanvas = _dragMovingCanvas;
+    movingBaseScale = pScale;
   }
 
   const scaledMoving = maybeDownscaleMovingCanvas(movingCanvas, options.preferDownscaledProxy, movingBaseScale);

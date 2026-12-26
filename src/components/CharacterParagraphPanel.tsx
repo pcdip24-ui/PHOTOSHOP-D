@@ -1,11 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Upload } from 'lucide-react';
+import { RefreshCw, Upload } from 'lucide-react';
 import { TextData } from '../engine/types';
 import {
   ensureFontLoaded,
+  FONT_CATALOG,
   FontEntry,
   hydrateStoredCustomFonts,
   PHOTOSHOP_FONT_FAMILIES,
+  queryInstalledLocalFonts,
   registerCustomFontFile,
   TEXT_WARP_STYLES,
 } from '../engine/textWarp';
@@ -22,6 +24,7 @@ const LEADING_PRESETS = ['auto', 8, 10, 12, 14, 18, 24, 30, 36, 48, 60, 72] as c
 const LANGUAGES = [
   'English: USA',
   'Bengali',
+  'Hindi: Devanagari',
   'Polish',
   'French',
   'German',
@@ -47,6 +50,10 @@ export const CharacterParagraphPanel: React.FC<CharacterParagraphPanelProps> = (
   const [activeTab, setActiveTab] = useState<'character' | 'paragraph'>('character');
   const [menuOpen, setMenuOpen] = useState(false);
   const [customFonts, setCustomFonts] = useState<FontEntry[]>([]);
+  const [localFonts, setLocalFonts] = useState<FontEntry[]>([]);
+  const [scanningLocal, setScanningLocal] = useState(false);
+  const [fontFilter, setFontFilter] = useState<'all' | 'bengali' | 'hindi' | 'english' | 'custom'>('all');
+  const [fontSearch, setFontSearch] = useState('');
   const [sizeDropdownOpen, setSizeDropdownOpen] = useState(false);
   const [leadingDropdownOpen, setLeadingDropdownOpen] = useState(false);
   const [trackingDropdownOpen, setTrackingDropdownOpen] = useState(false);
@@ -62,14 +69,47 @@ export const CharacterParagraphPanel: React.FC<CharacterParagraphPanelProps> = (
     };
   }, []);
 
+  const handleRefreshLocalFonts = async () => {
+    setScanningLocal(true);
+    try {
+      const res = await queryInstalledLocalFonts();
+      if (res.status === 'ok') {
+        setLocalFonts(res.fonts);
+      }
+    } finally {
+      setScanningLocal(false);
+    }
+  };
+
   const allFontFamilies = React.useMemo(() => {
-    const set = new Set<string>([
-      ...customFonts.map((f) => f.family),
-      curText.fontFamily,
-      ...PHOTOSHOP_FONT_FAMILIES,
-    ]);
-    return Array.from(set).filter(Boolean);
-  }, [customFonts, curText.fontFamily]);
+    const q = fontSearch.trim().toLowerCase();
+    const entries: FontEntry[] = [
+      ...customFonts,
+      ...localFonts,
+      ...FONT_CATALOG,
+    ];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    if (curText.fontFamily && !q && fontFilter === 'all') {
+      seen.add(curText.fontFamily.toLowerCase());
+      out.push(curText.fontFamily);
+    }
+    for (const f of entries) {
+      const k = f.family.toLowerCase();
+      if (seen.has(k)) continue;
+      if (fontFilter === 'bengali' && f.category !== 'bengali') continue;
+      if (fontFilter === 'hindi' && f.category !== 'hindi') continue;
+      if (fontFilter === 'english' && ['bengali', 'hindi'].includes(f.category)) continue;
+      if (fontFilter === 'custom' && f.source !== 'custom' && f.source !== 'local') continue;
+      if (q && !k.includes(q) && !f.sample.toLowerCase().includes(q)) continue;
+      seen.add(k);
+      out.push(f.family);
+    }
+    if (out.length === 0) {
+      return Array.from(new Set([curText.fontFamily, ...PHOTOSHOP_FONT_FAMILIES].filter(Boolean)));
+    }
+    return out;
+  }, [customFonts, localFonts, curText.fontFamily, fontFilter, fontSearch]);
 
   const handleUploadFonts = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -196,7 +236,17 @@ export const CharacterParagraphPanel: React.FC<CharacterParagraphPanelProps> = (
         <div className="relative flex items-center gap-1 pr-1.5">
           <button
             type="button"
-            title="Upload Custom Font (.ttf, .otf, .woff)"
+            title="Detect / Refresh Windows System Fonts"
+            aria-label="Detect System Fonts"
+            disabled={scanningLocal}
+            onClick={handleRefreshLocalFonts}
+            className="p-1 rounded hover:bg-[#4a4a4a] text-[#cfcfcf] hover:text-white disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3 h-3 ${scanningLocal ? 'animate-spin' : ''}`} />
+          </button>
+          <button
+            type="button"
+            title="Upload Custom Font (.ttf, .otf, .woff, .woff2)"
             aria-label="Upload Custom Font"
             onClick={() => fileInputRef.current?.click()}
             className="p-1 rounded hover:bg-[#4a4a4a] text-[#cfcfcf] hover:text-white"
@@ -214,6 +264,16 @@ export const CharacterParagraphPanel: React.FC<CharacterParagraphPanelProps> = (
           </button>
           {menuOpen && (
             <div className="absolute right-0 top-7 z-40 w-44 bg-[#2d2d2d] border border-[#1b1b1b] rounded shadow-xl py-1 text-[11px] text-[#e6e6e6]">
+              <button
+                type="button"
+                onClick={() => {
+                  handleRefreshLocalFonts();
+                  setMenuOpen(false);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-[#444] flex items-center justify-between"
+              >
+                <span>Detect System Fonts</span>
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -252,6 +312,30 @@ export const CharacterParagraphPanel: React.FC<CharacterParagraphPanelProps> = (
 
       {activeTab === 'character' ? (
         <div className="p-2.5 space-y-2">
+          {/* Font search + quick script filter */}
+          <div className="grid grid-cols-[1fr_76px] gap-1">
+            <input
+              type="text"
+              aria-label="Search Fonts"
+              placeholder="Search Bengali / Hindi / English..."
+              value={fontSearch}
+              onChange={(e) => setFontSearch(e.target.value)}
+              className="h-[20px] bg-[#2a2a2a] border border-[#4b4b4b] rounded-[2px] px-1.5 text-[10.5px] text-white outline-none focus:border-[#5c8df6]"
+            />
+            <select
+              aria-label="Font Script Category"
+              value={fontFilter}
+              onChange={(e) => setFontFilter(e.target.value as 'all' | 'bengali' | 'hindi' | 'english' | 'custom')}
+              className="h-[20px] bg-[#2a2a2a] border border-[#4b4b4b] rounded-[2px] px-1 text-[10px] text-[#e5e7eb] outline-none"
+            >
+              <option value="all">All</option>
+              <option value="bengali">বাংলা</option>
+              <option value="hindi">हिन्दी</option>
+              <option value="english">English</option>
+              <option value="custom">Custom/PC</option>
+            </select>
+          </div>
+
           {/* Row 1: Font Family & Style */}
           <div className="grid grid-cols-[1.35fr_1fr] gap-1.5">
             <select

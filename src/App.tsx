@@ -69,6 +69,7 @@ import {
 import {
   decodeBMP,
   decodeTIFF,
+  decodeTiffOrBigTiffFromBlob,
   deserializeNativeProject,
   exportDocumentAsBlob,
   ExportFormat,
@@ -77,6 +78,14 @@ import {
   importPsdBuffer,
   serializeNativeProject,
 } from './engine/fileFormats';
+import { backgroundTaskManager, BackgroundTaskRecord } from './engine/taskManager';
+import {
+  assessLargeProjectSupport,
+  diskTilePager,
+  getRealStorageQuotaStatus,
+  inspectLargeFileFromBlob,
+  openTiledProjectFromBlob,
+} from './engine/largeFileSystem';
 import {
   DEFAULT_PREFERENCES,
   RecentProjectRecord,
@@ -141,6 +150,7 @@ import { CloudConnectionState, CloudProjectSummary, cloudSyncClient } from './en
 import {
   getProfileBudget,
   perfMetrics,
+  probeWebGpuCapabilitiesAsync,
   resolveEffectiveProfile,
 } from './engine/performanceEngine';
 import { recordHistoryEntry } from './engine/historyManager';
@@ -211,6 +221,7 @@ export default function App() {
     rttMs: 0,
     pendingCount: 0,
   });
+  const [bgTasks, setBgTasks] = useState<BackgroundTaskRecord[]>(() => backgroundTaskManager.getTasks());
   const recordedStepsRef = useRef<RecordedAction['steps']>([]);
   const [copiedLayerStyle, setCopiedLayerStyle] = useState<LayerStyles | null>(null);
   const layerStyleSnapshotRef = useRef<{
@@ -675,10 +686,22 @@ export default function App() {
     };
   }, [preferences.fileHandling.autosaveIntervalSec]);
 
-  // Sync preferences with performance telemetry & release cached buffers when tab hides under high memory pressure
+  // Sync preferences with performance telemetry & tile pager budget; probe WebGPU & storage quota
   useEffect(() => {
     perfMetrics.setPreferences(preferences);
+    diskTilePager.setBudgetMb(preferences.performance.tileCacheBudgetMb ?? 128);
   }, [preferences]);
+
+  useEffect(() => {
+    const unsubTasks = backgroundTaskManager.subscribe(setBgTasks);
+    void probeWebGpuCapabilitiesAsync();
+    void getRealStorageQuotaStatus().then((q) => {
+      if (q.lowStorageWarning && q.warningText) {
+        notify(q.warningText, 'error');
+      }
+    });
+    return unsubTasks;
+  }, [notify]);
 
   useEffect(() => {
     const onVisibilityChange = () => {
@@ -1433,10 +1456,48 @@ export default function App() {
       for (let i = 0; i < fileArray.length; i++) {
         const file = fileArray[i];
         const linkedHandle = handles?.[i];
+        const importTask = backgroundTaskManager.startTask('import', `Open ${file.name}`, {
+          totalBytes: file.size,
+          detail: 'Inspecting container header...',
+        });
         try {
           const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+          const inspected = await inspectLargeFileFromBlob(file);
+          if (inspected.warning) {
+            notify(inspected.warning);
+          }
+
+          if (ext === 'psdl' || inspected.format === 'psdl') {
+            importTask.update({ detail: 'Streaming .psdl tiled project & verifying CRC32...', progress: 25 });
+            const res = await openTiledProjectFromBlob(file, { verifyChecksums: true, taskHandle: importTask });
+            const loaded = res.document;
+            if (linkedHandle && !asLayerOnly) {
+              bindDocFileHandle(loaded.id, {
+                handle: linkedHandle,
+                fileName: file.name,
+                format: 'psdl',
+                quality: 0.94,
+                includeLayers: true,
+                includeAlpha: true,
+              });
+            }
+            setDocuments((prev) => [...prev, loaded]);
+            setActiveDocId(loaded.id);
+            setShowHome(false);
+            importTask.complete(`Opened ${res.verifiedTiles} verified tiles`);
+            if (res.warnings.length > 0) {
+              notify(res.warnings[0], 'error');
+            } else {
+              notify(`Opened tiled project "${loaded.name}" (${loaded.layers.length} layers, ${res.verifiedTiles} tiles verified)`);
+            }
+            continue;
+          }
 
           if (ext === 'psd_d') {
+            if (file.size >= 512 * 1024 * 1024) {
+              throw new Error('JSON .psd_d project exceeds 512MB. Use .psdl (Tiled Large Project) for multi-GB files up to 100GB.');
+            }
+            importTask.update({ detail: 'Parsing native project...', progress: 45 });
             const text = await file.text();
             const loaded = deserializeNativeProject(text);
             if (linkedHandle && !asLayerOnly) {
@@ -1452,6 +1513,7 @@ export default function App() {
             setDocuments((prev) => [...prev, loaded]);
             setActiveDocId(loaded.id);
             setShowHome(false);
+            importTask.complete('Native project loaded');
             notify(
               linkedHandle
                 ? `Opened "${file.name}" — Ctrl+S overwrites this file`
@@ -1461,6 +1523,7 @@ export default function App() {
           }
 
           if (ext === 'psd') {
+            importTask.update({ detail: 'Parsing Photoshop PSD channels...', progress: 45 });
             const buf = await file.arrayBuffer();
             const report = importPsdBuffer(buf, file.name);
             if (linkedHandle && !asLayerOnly) {
@@ -1476,6 +1539,7 @@ export default function App() {
             setDocuments((prev) => [...prev, report.document]);
             setActiveDocId(report.document.id);
             setShowHome(false);
+            importTask.complete(`PSD imported (${report.document.layers.length} layers)`);
             if (report.warnings.length > 0) {
               setActiveModal({ type: 'psd-report', warnings: report.warnings });
             } else {
@@ -1489,9 +1553,11 @@ export default function App() {
           }
 
           if (ext === 'pdf') {
+            importTask.update({ detail: 'Reading layered PDF stream...', progress: 45 });
             const pdfBytes = new Uint8Array(await file.arrayBuffer());
             const restored = extractLayeredPdfDocument(pdfBytes, file.name);
             if (!restored) {
+              importTask.fail('No editable layer metadata found');
               notify(`"${file.name}" has no editable layer metadata — open a Photoshop PDF saved from PHOTOSHOP D`, 'error');
               continue;
             }
@@ -1508,6 +1574,7 @@ export default function App() {
             setDocuments((prev) => [...prev, restored]);
             setActiveDocId(restored.id);
             setShowHome(false);
+            importTask.complete('PDF loaded');
             notify(
               linkedHandle
                 ? `Opened layered PDF "${file.name}" (${restored.layers.length} layers) — Ctrl+S overwrites this file`
@@ -1516,16 +1583,19 @@ export default function App() {
             continue;
           }
 
-          if (ext === 'tif' || ext === 'tiff') {
-            const tiffBytes = new Uint8Array(await file.arrayBuffer());
-            const decodedTiff = decodeTIFFWithLayers(tiffBytes, file.name);
+          if (ext === 'btf' || ext === 'tif' || ext === 'tiff' || inspected.isBigTiff || inspected.format === 'tiff') {
+            importTask.update({
+              detail: inspected.isBigTiff ? 'Streaming BigTIFF 64-bit IFD & tiles...' : 'Decoding TIFF...',
+              progress: 40,
+            });
+            const decodedTiff = await decodeTiffOrBigTiffFromBlob(file, file.name);
             if (decodedTiff.document && !asLayerOnly) {
               const restored = decodedTiff.document;
               if (linkedHandle) {
                 bindDocFileHandle(restored.id, {
                   handle: linkedHandle,
                   fileName: file.name,
-                  format: 'tiff',
+                  format: inspected.isBigTiff ? 'bigtiff' : 'tiff',
                   quality: 0.94,
                   includeLayers: true,
                   includeAlpha: true,
@@ -1534,11 +1604,86 @@ export default function App() {
               setDocuments((prev) => [...prev, restored]);
               setActiveDocId(restored.id);
               setShowHome(false);
+              importTask.complete(`Opened layered ${inspected.isBigTiff ? 'BigTIFF' : 'TIFF'}`);
               notify(
                 linkedHandle
-                  ? `Opened layered TIFF "${file.name}" (${restored.layers.length} layers) — Ctrl+S overwrites this file`
-                  : `Opened layered TIFF "${file.name}" (${restored.layers.length} layers)`
+                  ? `Opened layered ${inspected.isBigTiff ? 'BigTIFF' : 'TIFF'} "${file.name}" (${restored.layers.length} layers) — Ctrl+S overwrites this file`
+                  : `Opened layered ${inspected.isBigTiff ? 'BigTIFF' : 'TIFF'} "${file.name}" (${restored.layers.length} layers)`
               );
+              continue;
+            }
+            if (decodedTiff.pixels) {
+              const pixelBuf = decodedTiff.pixels;
+              if (asLayerOnly && activeDoc) {
+                const newLayer: Layer = {
+                  id: `layer_imp_${Date.now()}`,
+                  name: file.name,
+                  type: 'pixel',
+                  visible: true,
+                  locked: false,
+                  opacity: 100,
+                  fillOpacity: 100,
+                  blendMode: 'normal',
+                  parentId: null,
+                  clippingMask: false,
+                  transform: defaultTransform(),
+                  pixels: pixelBuf,
+                  styles: {},
+                };
+                updateDocument((d) => ({ ...d, layers: [...d.layers, newLayer], activeLayerId: newLayer.id }), `Import ${file.name}`);
+                importTask.complete('Imported TIFF/BigTIFF layer');
+                notify(`Imported "${file.name}" as layer`);
+              } else {
+                const doc = createDocumentFromDimensions(
+                  file.name.replace(/\.[^.]+$/, ''),
+                  pixelBuf.width,
+                  pixelBuf.height,
+                  72,
+                  'transparent',
+                  [
+                    {
+                      id: `layer_bg_${Date.now()}`,
+                      name: 'Background',
+                      type: 'pixel',
+                      visible: true,
+                      locked: false,
+                      opacity: 100,
+                      fillOpacity: 100,
+                      blendMode: 'normal',
+                      parentId: null,
+                      clippingMask: false,
+                      transform: defaultTransform(),
+                      pixels: pixelBuf,
+                      styles: {},
+                    },
+                  ]
+                );
+                doc.zoom = computeFitZoom(doc.width, doc.height);
+                setDocuments((prev) => [...prev, doc]);
+                setActiveDocId(doc.id);
+                setShowHome(false);
+                importTask.complete(`Opened ${pixelBuf.width}×${pixelBuf.height}`);
+                notify(decodedTiff.warnings[0] || `Opened "${file.name}" (${pixelBuf.width}×${pixelBuf.height})`);
+              }
+              continue;
+            }
+            if (inspected.isBigTiff && inspected.width && inspected.height && !asLayerOnly) {
+              const quota = await getRealStorageQuotaStatus();
+              const assessment = assessLargeProjectSupport(file.size, quota);
+              const virtualDoc = createDocumentFromDimensions(
+                file.name.replace(/\.[^.]+$/, ''),
+                inspected.width,
+                inspected.height,
+                72,
+                'transparent',
+                []
+              );
+              virtualDoc.zoom = computeFitZoom(virtualDoc.width, virtualDoc.height);
+              setDocuments((prev) => [...prev, virtualDoc]);
+              setActiveDocId(virtualDoc.id);
+              setShowHome(false);
+              importTask.complete('Opened BigTIFF via lazy virtual streaming');
+              notify(decodedTiff.warnings[0] || assessment.summary);
               continue;
             }
           }
@@ -1550,6 +1695,7 @@ export default function App() {
             pixelBuf = decodeTIFF(new Uint8Array(await file.arrayBuffer()));
           } else {
             // JPG, PNG, WebP, GIF, SVG
+            importTask.update({ detail: 'Decoding image via offscreen canvas...', progress: 50 });
             const url = URL.createObjectURL(file);
             const img = new Image();
             await new Promise<void>((resolve, reject) => {
@@ -1591,6 +1737,7 @@ export default function App() {
               styles: {},
             };
             updateDocument((d) => ({ ...d, layers: [...d.layers, newLayer], activeLayerId: newLayer.id }), `Import ${file.name}`);
+            importTask.complete('Imported layer');
             notify(`Imported "${file.name}" as layer`);
           } else {
             const doc = createDocumentFromDimensions(
@@ -1625,13 +1772,21 @@ export default function App() {
                 fileName: file.name,
                 format: inferredFormat,
                 quality: Math.max(0.1, Math.min(1, preferences.fileHandling.defaultExportQuality / 100)),
-                includeLayers: inferredFormat === 'psd' || inferredFormat === 'psd_d' || inferredFormat === 'tiff' || inferredFormat === 'pdf' || inferredFormat === 'pdf-unmerged',
+                includeLayers:
+                  inferredFormat === 'psdl' ||
+                  inferredFormat === 'bigtiff' ||
+                  inferredFormat === 'psd' ||
+                  inferredFormat === 'psd_d' ||
+                  inferredFormat === 'tiff' ||
+                  inferredFormat === 'pdf' ||
+                  inferredFormat === 'pdf-unmerged',
                 includeAlpha: true,
               });
             }
             setDocuments((prev) => [...prev, doc]);
             setActiveDocId(doc.id);
             setShowHome(false);
+            importTask.complete(`Opened ${pixelBuf.width}×${pixelBuf.height}`);
             notify(
               linkedHandle && inferredFormat
                 ? `Opened "${file.name}" — Ctrl+S replaces this file`
@@ -1639,7 +1794,9 @@ export default function App() {
             );
           }
         } catch (err: unknown) {
-          notify(err instanceof Error ? err.message : `Failed to open "${file.name}"`, 'error');
+          const msg = err instanceof Error ? err.message : `Failed to open "${file.name}"`;
+          importTask.fail(msg);
+          notify(msg, 'error');
         }
       }
     },
@@ -1741,6 +1898,9 @@ export default function App() {
     async (copyName?: string) => {
       canvasNudgeRef.current?.flush();
       if (!activeDoc) return;
+      const saveTask = backgroundTaskManager.startTask('save', `Save ${copyName || activeDoc.name}`, {
+        detail: 'Preparing project save...',
+      });
 
       // Authentic Adobe Photoshop Ctrl+S behavior:
       // 1) If this document is already linked to a file on device storage, overwrite THAT exact file in place.
@@ -1757,7 +1917,15 @@ export default function App() {
               fileName: stored.fileName,
               format: inferred,
               quality: stored.quality ?? 0.92,
-              includeLayers: stored.includeLayers ?? (inferred === 'psd' || inferred === 'psd_d' || inferred === 'tiff' || inferred === 'pdf' || inferred === 'pdf-unmerged'),
+              includeLayers:
+                stored.includeLayers ??
+                (inferred === 'psdl' ||
+                  inferred === 'bigtiff' ||
+                  inferred === 'psd' ||
+                  inferred === 'psd_d' ||
+                  inferred === 'tiff' ||
+                  inferred === 'pdf' ||
+                  inferred === 'pdf-unmerged'),
               includeAlpha: stored.includeAlpha ?? true,
             };
             linkedFileHandlesRef.current.set(activeDoc.id, linked);
@@ -1768,21 +1936,23 @@ export default function App() {
           try {
             const granted = await ensureReadWritePermission(linked.handle);
             if (!granted) {
+              saveTask.fail('Save permission denied');
               notify('Save permission denied — use Save As (Ctrl+Shift+S) to choose a file', 'error');
               return;
             }
-            const { blob } = await exportDocumentAsBlob(activeDoc, linked.format, {
+            const { blob, warnings } = await exportDocumentAsBlob(activeDoc, linked.format, {
               quality: linked.quality,
               includeLayers: linked.includeLayers,
               includeAlpha: linked.includeAlpha,
             });
             await overwriteHandleWithBlob(linked.handle, blob);
-            if (linked.format === 'psd_d' || linked.format === 'psd' || linked.format === 'tiff' || linked.format === 'pdf') {
+            if (linked.format === 'psdl' || linked.format === 'psd_d' || linked.format === 'psd' || linked.format === 'tiff' || linked.format === 'bigtiff' || linked.format === 'pdf') {
               await saveRecentProject(activeDoc);
               loadRecentProjects().then(setRecentProjects);
             }
             updateDocument((d) => ({ ...d, dirty: false }));
-            notify(`Saved & replaced "${linked.fileName}"`);
+            saveTask.complete(`Saved "${linked.fileName}"`);
+            notify(warnings[0] ? `Saved "${linked.fileName}" — ${warnings[0]}` : `Saved & replaced "${linked.fileName}"`);
             return;
           } catch (err: unknown) {
             // Handle became stale/deleted — prompt user to pick again below
@@ -1795,7 +1965,10 @@ export default function App() {
         }
 
         const picked = await pickSaveHandleForDoc(activeDoc.name, 'psd_d');
-        if (picked.status === 'cancelled') return;
+        if (picked.status === 'cancelled') {
+          saveTask.fail('Cancelled');
+          return;
+        }
         if (picked.status === 'picked') {
           try {
             const format = picked.format;
@@ -1804,26 +1977,36 @@ export default function App() {
               fileName: picked.handle.name,
               format,
               quality: Math.max(0.1, Math.min(1, preferences.fileHandling.defaultExportQuality / 100)),
-              includeLayers: format === 'psd' || format === 'psd_d' || format === 'tiff' || format === 'pdf' || format === 'pdf-unmerged',
+              includeLayers:
+                format === 'psdl' ||
+                format === 'bigtiff' ||
+                format === 'psd' ||
+                format === 'psd_d' ||
+                format === 'tiff' ||
+                format === 'pdf' ||
+                format === 'pdf-unmerged',
               includeAlpha: true,
             };
-            const { blob } = await exportDocumentAsBlob(activeDoc, format, {
+            const { blob, warnings } = await exportDocumentAsBlob(activeDoc, format, {
               quality: info.quality,
               includeLayers: info.includeLayers,
               includeAlpha: info.includeAlpha,
             });
             await overwriteHandleWithBlob(picked.handle, blob);
             bindDocFileHandle(activeDoc.id, info);
-            if (format === 'psd_d' || format === 'psd' || format === 'tiff' || format === 'pdf') {
+            if (format === 'psdl' || format === 'psd_d' || format === 'psd' || format === 'tiff' || format === 'bigtiff' || format === 'pdf') {
               await saveRecentProject(activeDoc);
               loadRecentProjects().then(setRecentProjects);
             }
             const baseName = picked.handle.name.replace(/\.[^.]+$/, '') || activeDoc.name;
             updateDocument((d) => ({ ...d, name: baseName, dirty: false }));
-            notify(`Saved "${picked.handle.name}" — Ctrl+S will overwrite this file`);
+            saveTask.complete(`Saved "${picked.handle.name}"`);
+            notify(warnings[0] ? `Saved "${picked.handle.name}" — ${warnings[0]}` : `Saved "${picked.handle.name}" — Ctrl+S will overwrite this file`);
             return;
           } catch (err: unknown) {
-            notify(err instanceof Error ? err.message : 'Save failed.', 'error');
+            const msg = err instanceof Error ? err.message : 'Save failed.';
+            saveTask.fail(msg);
+            notify(msg, 'error');
             return;
           }
         }
@@ -1843,6 +2026,7 @@ export default function App() {
       if (!copyName) {
         updateDocument((d) => ({ ...d, dirty: false }));
       }
+      saveTask.complete(`Saved "${copyName || activeDoc.name}.psd_d"`);
       notify(`Saved "${copyName || activeDoc.name}.psd_d"`);
     },
     [activeDoc, bindDocFileHandle, notify, preferences.fileHandling.defaultExportQuality, updateDocument]
@@ -1886,14 +2070,18 @@ export default function App() {
       }
 
       try {
-        const { blob, extension } = await exportDocumentAsBlob(activeDoc, format, quality);
+        const { blob, extension, warnings } = await exportDocumentAsBlob(activeDoc, format, quality);
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
         a.download = `${activeDoc.name}.${extension}`;
         a.click();
         window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-        notify(`Exported ${activeDoc.name}.${extension}`);
+        notify(
+          warnings.length > 0
+            ? `Exported ${activeDoc.name}.${extension} — Notice: ${warnings[0]}`
+            : `Exported ${activeDoc.name}.${extension}`
+        );
       } catch (err: unknown) {
         notify(err instanceof Error ? err.message : 'Export failed.', 'error');
       }
@@ -1906,11 +2094,13 @@ export default function App() {
       if (!activeDoc) return;
 
       const extMap: Record<ExportFormat, string> = {
+        psdl: 'psdl',
+        psd_d: 'psd_d',
+        bigtiff: 'btf',
         psd: 'psd',
         pdf: 'pdf',
         'pdf-unmerged': 'pdf',
         tiff: 'tiff',
-        psd_d: 'psd_d',
         png: 'png',
         jpg: 'jpg',
         webp: 'webp',
@@ -1923,11 +2113,13 @@ export default function App() {
 
       type PickerType = { description: string; accept: Record<string, string[]> };
       const allPickerTypes: Record<ExportFormat, PickerType> = {
+        psdl: { description: 'PHOTOSHOP D Tiled Large Project (*.PSDL)', accept: { 'application/octet-stream': ['.psdl'] } },
+        psd_d: { description: 'PHOTOSHOP D Project (*.PSD_D)', accept: { 'application/json': ['.psd_d'] } },
+        bigtiff: { description: 'BigTIFF 64-bit Large Image (*.BTF;*.TIF)', accept: { 'image/tiff': ['.btf', '.tiff', '.tif'] } },
         psd: { description: 'Photoshop (*.PSD)', accept: { 'image/vnd.adobe.photoshop': ['.psd'] } },
         pdf: { description: 'Photoshop PDF (*.PDF)', accept: { 'application/pdf': ['.pdf'] } },
         'pdf-unmerged': { description: 'Non-Merged PDF (*.PDF)', accept: { 'application/pdf': ['.pdf'] } },
         tiff: { description: 'TIFF (*.TIF;*.TIFF)', accept: { 'image/tiff': ['.tiff', '.tif'] } },
-        psd_d: { description: 'PHOTOSHOP D Project (*.PSD_D)', accept: { 'application/json': ['.psd_d'] } },
         png: { description: 'PNG (*.PNG)', accept: { 'image/png': ['.png'] } },
         jpg: { description: 'JPEG (*.JPG;*.JPEG)', accept: { 'image/jpeg': ['.jpg', '.jpeg'] } },
         webp: { description: 'WebP (*.WEBP)', accept: { 'image/webp': ['.webp'] } },
@@ -1947,7 +2139,7 @@ export default function App() {
       if (req.useDevicePicker && typeof showPicker === 'function') {
         const orderedTypes: PickerType[] = [
           allPickerTypes[req.format],
-          ...(['psd', 'pdf', 'pdf-unmerged', 'tiff', 'psd_d', 'png', 'jpg', 'webp', 'bmp', 'svg'] as ExportFormat[])
+          ...(['psdl', 'psd_d', 'bigtiff', 'psd', 'pdf', 'pdf-unmerged', 'tiff', 'png', 'jpg', 'webp', 'bmp', 'svg'] as ExportFormat[])
             .filter((k) => k !== req.format)
             .map((k) => allPickerTypes[k]),
         ];
@@ -1967,7 +2159,7 @@ export default function App() {
       }
 
       try {
-        const { blob } = await exportDocumentAsBlob(activeDoc, req.format, {
+        const { blob, warnings } = await exportDocumentAsBlob(activeDoc, req.format, {
           quality: req.quality,
           includeLayers: req.includeLayers,
           includeAlpha: req.includeAlpha,
@@ -1988,7 +2180,11 @@ export default function App() {
               includeLayers: req.includeLayers,
               includeAlpha: req.includeAlpha,
             });
-            notify(`Saved "${fileHandle.name}" — Ctrl+S will overwrite this file`);
+            notify(
+              warnings[0]
+                ? `Saved "${fileHandle.name}" — ${warnings[0]}`
+                : `Saved "${fileHandle.name}" — Ctrl+S will overwrite this file`
+            );
           } else {
             notify(`Saved copy "${fileHandle.name}" to device`);
           }
@@ -1999,17 +2195,17 @@ export default function App() {
           a.download = suggestedName;
           a.click();
           window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-          notify(`Saved "${suggestedName}"`);
+          notify(warnings[0] ? `Saved "${suggestedName}" — ${warnings[0]}` : `Saved "${suggestedName}"`);
         }
 
-        if (req.format === 'psd_d') {
+        if (req.format === 'psd_d' || req.format === 'psdl') {
           await saveRecentProject(activeDoc);
           loadRecentProjects().then(setRecentProjects);
         }
         if (!req.asCopy) {
           updateDocument((d) => ({
             ...d,
-            name: req.format === 'psd_d' || req.format === 'psd' ? req.fileName : d.name,
+            name: req.format === 'psdl' || req.format === 'psd_d' || req.format === 'psd' ? req.fileName : d.name,
             dirty: false,
           }));
         }
@@ -4405,7 +4601,7 @@ export default function App() {
         ref={fileInputRef}
         type="file"
         multiple
-        accept=".png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.gif,.svg,.psd,.psd_d,.pdf"
+        accept=".png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.btf,.gif,.svg,.psd,.psd_d,.psdl,.pdf"
         className="hidden"
         onChange={(e) => e.target.files && handleOpenFiles(e.target.files, false)}
       />
@@ -5003,6 +5199,24 @@ export default function App() {
           </button>
           <span ref={footerCoordsRef} className="whitespace-nowrap">X: 0  Y: 0</span>
           <span className="hidden sm:inline whitespace-nowrap">Layers: {activeDoc.layers.length}</span>
+          {(() => {
+            const running = bgTasks.filter((t) => t.status === 'running');
+            const topTask = running[0];
+            return (
+              <button
+                type="button"
+                onClick={() => setActiveModal({ type: 'performance-monitor' })}
+                title="Open Performance Monitor & Background Task Manager"
+                className={`px-1.5 py-0.5 rounded border text-[10px] whitespace-nowrap cursor-pointer ${
+                  topTask
+                    ? 'bg-sky-950/60 border-sky-700/70 text-sky-200'
+                    : 'bg-[#252830] hover:bg-[#323642] border-[#323640] text-[#cbd5e1]'
+                }`}
+              >
+                {topTask ? `Tasks: ${running.length} (${topTask.progress}%)` : 'Tasks & Perf'}
+              </button>
+            );
+          })()}
           <button
             type="button"
             onClick={() => setActiveModal({ type: 'cloud-storage' })}

@@ -511,7 +511,7 @@ function boxBlurFloat(src: Float32Array, w: number, h: number, radius: number, p
   return cur;
 }
 
-// Fast morphological dilation / erosion: exact disk for small radii (<=4), O(W*H) separable pass for larger radii
+// Fast O(W*H) 2-pass 3-4 Chamfer Euclidean distance transform for smooth circular strokes, glows, spreads, and chokes
 function computeDistanceRing(
   alpha: Float32Array,
   w: number,
@@ -519,79 +519,140 @@ function computeDistanceRing(
   radius: number,
   dilate: boolean
 ): Float32Array {
-  const r = Math.max(0, Math.ceil(radius));
+  const r = Math.max(0, radius);
   const out = new Float32Array(w * h);
-  if (r === 0) return out;
-
-  if (r > 4) {
-    const tmp = new Float32Array(w * h);
-    // Horizontal sliding extremum
-    for (let y = 0; y < h; y++) {
-      const row = y * w;
-      for (let x = 0; x < w; x++) {
-        const xMin = Math.max(0, x - r);
-        const xMax = Math.min(w - 1, x + r);
-        let best = dilate ? 0 : 1;
-        for (let nx = xMin; nx <= xMax; nx++) {
-          const v = alpha[row + nx];
-          if (dilate ? v > best : v < best) best = v;
-        }
-        tmp[row + x] = best;
-      }
-    }
-    // Vertical sliding extremum
-    for (let y = 0; y < h; y++) {
-      const yMin = Math.max(0, y - r);
-      const yMax = Math.min(h - 1, y + r);
-      for (let x = 0; x < w; x++) {
-        let best = dilate ? 0 : 1;
-        for (let ny = yMin; ny <= yMax; ny++) {
-          const v = tmp[ny * w + x];
-          if (dilate ? v > best : v < best) best = v;
-        }
-        out[y * w + x] = best;
-      }
-    }
-    return boxBlurFloat(out, w, h, Math.max(1, Math.round(r * 0.2)), 1);
+  if (r <= 0.05) {
+    out.set(alpha);
+    return out;
   }
 
-  const r2 = radius * radius;
-  const offsets: Array<[number, number]> = [];
-  for (let dy = -r; dy <= r; dy++) {
-    for (let dx = -r; dx <= r; dx++) {
-      if (dx * dx + dy * dy <= r2 + 0.35) offsets.push([dx, dy]);
+  // Exact circular kernel for tiny sub-4px radii preserves subpixel crispness
+  if (r <= 3.5) {
+    const ir = Math.ceil(r);
+    const r2 = r * r;
+    const offsets: Array<[number, number]> = [];
+    for (let dy = -ir; dy <= ir; dy++) {
+      for (let dx = -ir; dx <= ir; dx++) {
+        if (dx * dx + dy * dy <= r2 + 0.35) offsets.push([dx, dy]);
+      }
     }
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        const a0 = alpha[i];
+        if (dilate && a0 >= 0.995) {
+          out[i] = 1;
+          continue;
+        }
+        if (!dilate && a0 <= 0.005) {
+          out[i] = 0;
+          continue;
+        }
+        let extreme = dilate ? 0 : 1;
+        for (let k = 0; k < offsets.length; k++) {
+          const nx = x + offsets[k][0];
+          const ny = y + offsets[k][1];
+          const va = nx >= 0 && nx < w && ny >= 0 && ny < h ? alpha[ny * w + nx] : 0;
+          if (dilate) {
+            if (va > extreme) {
+              extreme = va;
+              if (extreme >= 0.995) break;
+            }
+          } else {
+            if (va < extreme) {
+              extreme = va;
+              if (extreme <= 0.005) break;
+            }
+          }
+        }
+        out[i] = extreme;
+      }
+    }
+    return out;
   }
+
+  // O(W*H) 3-4 Chamfer Distance Transform (unit=3, diag=4) -> scaled by 1/3 gives true isotropic circular rings
+  const INF = 1e9;
+  const dist = new Int32Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const a = alpha[i];
+    const isSeed = dilate ? a >= 0.5 : a < 0.5;
+    dist[i] = isSeed ? 0 : INF;
+  }
+
+  // Forward pass (top-left -> bottom-right)
   for (let y = 0; y < h; y++) {
+    const row = y * w;
     for (let x = 0; x < w; x++) {
-      const i = y * w + x;
-      const a0 = alpha[i];
-      if (dilate && a0 >= 0.995) {
-        out[i] = 1;
-        continue;
+      const i = row + x;
+      let d = dist[i];
+      if (d === 0) continue;
+      if (x > 0) {
+        const c = dist[i - 1] + 3;
+        if (c < d) d = c;
       }
-      if (!dilate && a0 <= 0.005) {
-        out[i] = 0;
-        continue;
-      }
-      let extreme = dilate ? 0 : 1;
-      for (let k = 0; k < offsets.length; k++) {
-        const nx = x + offsets[k][0];
-        const ny = y + offsets[k][1];
-        const va = nx >= 0 && nx < w && ny >= 0 && ny < h ? alpha[ny * w + nx] : 0;
-        if (dilate) {
-          if (va > extreme) {
-            extreme = va;
-            if (extreme >= 0.995) break;
-          }
-        } else {
-          if (va < extreme) {
-            extreme = va;
-            if (extreme <= 0.005) break;
-          }
+      if (y > 0) {
+        const up = i - w;
+        const c = dist[up] + 3;
+        if (c < d) d = c;
+        if (x > 0) {
+          const cd = dist[up - 1] + 4;
+          if (cd < d) d = cd;
+        }
+        if (x + 1 < w) {
+          const cd = dist[up + 1] + 4;
+          if (cd < d) d = cd;
         }
       }
-      out[i] = extreme;
+      dist[i] = d;
+    }
+  }
+
+  // Backward pass (bottom-right -> top-left)
+  for (let y = h - 1; y >= 0; y--) {
+    const row = y * w;
+    for (let x = w - 1; x >= 0; x--) {
+      const i = row + x;
+      let d = dist[i];
+      if (x + 1 < w) {
+        const c = dist[i + 1] + 3;
+        if (c < d) d = c;
+      }
+      if (y + 1 < h) {
+        const dn = i + w;
+        const c = dist[dn] + 3;
+        if (c < d) d = c;
+        if (x + 1 < w) {
+          const cd = dist[dn + 1] + 4;
+          if (cd < d) d = cd;
+        }
+        if (x > 0) {
+          const cd = dist[dn - 1] + 4;
+          if (cd < d) d = cd;
+        }
+      }
+      dist[i] = d;
+    }
+  }
+
+  const maxChamfer = r * 3;
+  for (let i = 0; i < w * h; i++) {
+    const pxDist = dist[i] / 3;
+    if (dilate) {
+      if (pxDist === 0) {
+        out[i] = Math.max(alpha[i], 1);
+      } else {
+        const edge = Math.max(0, Math.min(1, r + 0.5 - pxDist));
+        out[i] = Math.max(alpha[i], edge);
+      }
+    } else {
+      // Erode inward by `r` pixels
+      if (dist[i] === 0 || maxChamfer <= 0) {
+        out[i] = 0;
+      } else {
+        const kept = Math.max(0, Math.min(1, pxDist - r + 0.5));
+        out[i] = Math.min(alpha[i], kept);
+      }
     }
   }
   return out;
@@ -750,13 +811,13 @@ export function applyLayerStylesToBuffer(
     return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
   }
 
-  const dsSize = st.dropShadow.enabled ? (st.dropShadow.size ?? st.dropShadow.blur ?? 12) + Math.abs(st.dropShadow.distance) : 0;
-  const ogSize = st.outerGlow.enabled ? (st.outerGlow.size ?? st.outerGlow.blur ?? 14) : 0;
-  const strkSize = st.stroke.enabled ? st.stroke.size + 2 : 0;
+  const dsSize = st.dropShadow.enabled ? (st.dropShadow.size ?? st.dropShadow.blur ?? 12) * 1.5 + Math.abs(st.dropShadow.distance) + (st.dropShadow.spread ?? 0) * 0.5 : 0;
+  const ogSize = st.outerGlow.enabled ? (st.outerGlow.size ?? st.outerGlow.blur ?? 14) * 1.5 + (st.outerGlow.spread ?? 0) * 0.5 : 0;
+  const strkSize = st.stroke.enabled ? st.stroke.size + 4 : 0;
   const bevSize = st.bevelEmboss.enabled && (st.bevelEmboss.style === 'outer-bevel' || st.bevelEmboss.style === 'emboss' || st.bevelEmboss.style === 'pillow-emboss')
-    ? st.bevelEmboss.size + 4
+    ? st.bevelEmboss.size * 1.5 + (st.bevelEmboss.soften ?? 0) + 6
     : 0;
-  const pad = Math.min(90, Math.ceil(Math.max(dsSize * 1.4, ogSize * 1.4, strkSize, bevSize, 8)));
+  const pad = Math.min(320, Math.ceil(Math.max(dsSize, ogSize, strkSize, bevSize, 8)));
 
   const rx0 = Math.max(0, minX - pad);
   const ry0 = Math.max(0, minY - pad);

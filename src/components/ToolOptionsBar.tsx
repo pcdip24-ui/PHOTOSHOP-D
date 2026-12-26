@@ -277,7 +277,7 @@ const ToolOptionsBarInner: React.FC<ToolOptionsBarProps> = ({
   const [fontMenuOpen, setFontMenuOpen] = React.useState(false);
   const [fontMenuPos, setFontMenuPos] = React.useState<{ top: number; left: number }>({ top: 84, left: 120 });
   const [fontQuery, setFontQuery] = React.useState('');
-  const [fontTab, setFontTab] = React.useState<'all' | 'downloaded' | 'bengali' | 'english' | 'stylish' | 'sites'>('all');
+  const [fontTab, setFontTab] = React.useState<'all' | 'downloaded' | 'bengali' | 'hindi' | 'unicode' | 'english' | 'stylish' | 'sites'>('all');
   const [customFonts, setCustomFonts] = React.useState<FontEntry[]>([]);
   const [localFonts, setLocalFonts] = React.useState<FontEntry[]>([]);
   const [fontNotice, setFontNotice] = React.useState<string | null>(null);
@@ -506,15 +506,16 @@ const ToolOptionsBarInner: React.FC<ToolOptionsBarProps> = ({
       if (res.status === 'ok') {
         setLocalFonts(res.fonts);
         setFontTab('downloaded');
+        const viaLabel = res.sourceType === 'bridge' ? 'Windows Desktop Bridge' : 'System Font API';
         showFontNotice(
           res.fonts.length > 0
-            ? `Found ${res.fonts.length} fonts on your PC`
-            : 'No extra PC fonts found.'
+            ? `Detected ${res.fonts.length} system fonts (${viaLabel})`
+            : `No extra system fonts returned (${viaLabel}).`
         );
       } else if (res.status === 'unsupported') {
-        showFontNotice('PC font scan not supported here — use + Add Font or drop files.');
+        showFontNotice('System font scan needs Chrome/Edge permission or desktop bridge — use + Add Font for .ttf/.otf/.woff2.');
       } else {
-        showFontNotice('PC font scan blocked — use + Add Font or drag & drop files.');
+        showFontNotice('System font access denied — click + Add Font or drop Windows C:\\Windows\\Fonts files here.');
       }
     } finally {
       setIsScanningLocal(false);
@@ -2623,8 +2624,10 @@ const ToolOptionsBarInner: React.FC<ToolOptionsBarProps> = ({
                   const filtered = allEntries.filter((f) => {
                     if (fontTab === 'downloaded' && f.source !== 'custom' && f.source !== 'local') return false;
                     if (fontTab === 'bengali' && f.category !== 'bengali') return false;
-                    if (fontTab === 'english' && f.category === 'bengali') return false;
-                    if (fontTab === 'stylish' && !['english-script', 'english-display', 'bengali'].includes(f.category)) return false;
+                    if (fontTab === 'hindi' && f.category !== 'hindi') return false;
+                    if (fontTab === 'unicode' && !['unicode', 'bengali', 'hindi'].includes(f.category)) return false;
+                    if (fontTab === 'english' && ['bengali', 'hindi'].includes(f.category)) return false;
+                    if (fontTab === 'stylish' && !['english-script', 'english-display', 'bengali', 'hindi'].includes(f.category)) return false;
                     if (q && !f.family.toLowerCase().includes(q) && !f.sample.toLowerCase().includes(q) && !f.category.toLowerCase().includes(q)) return false;
                     return true;
                   });
@@ -2663,25 +2666,25 @@ const ToolOptionsBarInner: React.FC<ToolOptionsBarProps> = ({
                             autoFocus
                             value={fontQuery}
                             onChange={(e) => setFontQuery(e.target.value)}
-                            placeholder="Search English / বাংলা font..."
+                            placeholder="Search English / বাংলা / हिन्दी font..."
                             className="flex-1 min-w-0 bg-[#16181d] border border-[#3a3e49] rounded px-2 py-1 text-[11px] text-white outline-none focus:border-[#3b82f6]"
                           />
                           <button
                             type="button"
                             onClick={handleScanLocalFonts}
                             disabled={isScanningLocal}
-                            title="Load installed/downloaded fonts directly from your PC"
+                            title="Detect & refresh installed Windows/system fonts"
                             className="px-2 py-1 rounded bg-[#363942] hover:bg-[#464a56] border border-[#4b505d] text-[#e5e7eb] text-[10.5px] whitespace-nowrap disabled:opacity-60"
                           >
-                            {isScanningLocal ? 'Scanning...' : 'Scan PC'}
+                            {isScanningLocal ? 'Scanning...' : 'Refresh PC'}
                           </button>
                           <button
                             type="button"
                             onClick={() => fontFileInputRef.current?.click()}
-                            title="Add one or more downloaded .ttf, .otf, .woff, or .woff2 fonts (saved permanently)"
+                            title="Import .ttf, .otf, .woff, .woff2 or Variable fonts"
                             className="px-2 py-1 rounded bg-[#3b82f6] hover:bg-[#2563eb] text-white text-[10.5px] font-medium whitespace-nowrap"
                           >
-                            + Add Font
+                            + Import
                           </button>
                         </div>
 
@@ -2690,6 +2693,8 @@ const ToolOptionsBarInner: React.FC<ToolOptionsBarProps> = ({
                             { id: 'all', label: `All (${allEntries.length})` },
                             { id: 'downloaded', label: `My Fonts (${userSavedCount})` },
                             { id: 'bengali', label: 'বাংলা' },
+                            { id: 'hindi', label: 'हिन्दी' },
+                            { id: 'unicode', label: 'Unicode' },
                             { id: 'english', label: 'English' },
                             { id: 'stylish', label: 'Stylish' },
                             { id: 'sites', label: 'Sites' },
@@ -2825,26 +2830,41 @@ const ToolOptionsBarInner: React.FC<ToolOptionsBarProps> = ({
                                 <div className="min-w-0 flex-1">
                                   <div className="flex items-center gap-1.5">
                                     <span className="text-[11px] font-medium truncate">{f.family}</span>
-                                    {f.category === 'bengali' && (
-                                      <span className={`text-[9px] px-1 rounded shrink-0 ${selected ? 'bg-white/20 text-white' : 'bg-[#38bdf8]/15 text-[#7dd3fc]'}`}>
-                                        বাংলা
-                                      </span>
-                                    )}
-                                    {f.source === 'custom' && (
-                                      <span className={`text-[9px] px-1 rounded shrink-0 ${selected ? 'bg-white/20 text-white' : 'bg-[#10b981]/15 text-[#6ee7b7]'}`}>
-                                        Saved
-                                      </span>
-                                    )}
-                                    {f.source === 'local' && (
-                                      <span className={`text-[9px] px-1 rounded shrink-0 ${selected ? 'bg-white/20 text-white' : 'bg-[#f59e0b]/15 text-[#fcd34d]'}`}>
-                                        PC
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div
-                                    className="text-[13px] leading-tight truncate opacity-95 mt-0.5"
-                                    style={{ fontFamily: `"${f.family}", "Hind Siliguri", "Noto Sans Bengali", "Plus Jakarta Sans", sans-serif` }}
-                                  >
+                                     {f.category === 'bengali' && (
+                                       <span className={`text-[9px] px-1 rounded shrink-0 ${selected ? 'bg-white/20 text-white' : 'bg-[#38bdf8]/15 text-[#7dd3fc]'}`}>
+                                         বাংলা
+                                       </span>
+                                     )}
+                                     {f.category === 'hindi' && (
+                                       <span className={`text-[9px] px-1 rounded shrink-0 ${selected ? 'bg-white/20 text-white' : 'bg-[#fb923c]/15 text-[#fdba74]'}`}>
+                                         हिन्दी
+                                       </span>
+                                     )}
+                                     {f.category === 'unicode' && (
+                                       <span className={`text-[9px] px-1 rounded shrink-0 ${selected ? 'bg-white/20 text-white' : 'bg-[#a855f7]/15 text-[#d8b4fe]'}`}>
+                                         UNI
+                                       </span>
+                                     )}
+                                     {f.isVariable && (
+                                       <span className={`text-[9px] px-1 rounded shrink-0 ${selected ? 'bg-white/20 text-white' : 'bg-[#06b6d4]/15 text-[#67e8f9]'}`} title={f.axes?.length ? `Variable axes: ${f.axes.join(', ')}` : 'Variable Font'}>
+                                         VAR
+                                       </span>
+                                     )}
+                                     {f.source === 'custom' && (
+                                       <span className={`text-[9px] px-1 rounded shrink-0 ${selected ? 'bg-white/20 text-white' : 'bg-[#10b981]/15 text-[#6ee7b7]'}`}>
+                                         Saved
+                                       </span>
+                                     )}
+                                     {f.source === 'local' && (
+                                       <span className={`text-[9px] px-1 rounded shrink-0 ${selected ? 'bg-white/20 text-white' : 'bg-[#f59e0b]/15 text-[#fcd34d]'}`}>
+                                         PC
+                                       </span>
+                                     )}
+                                   </div>
+                                   <div
+                                     className="text-[13px] leading-tight truncate opacity-95 mt-0.5"
+                                     style={{ fontFamily: `"${f.family}", "Hind Siliguri", "Noto Sans Bengali", "Noto Sans Devanagari", "Nirmala UI", "Plus Jakarta Sans", sans-serif` }}
+                                   >
                                     {previewSample}
                                   </div>
                                 </div>
