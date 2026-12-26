@@ -68,6 +68,10 @@ export interface PerformanceSnapshot {
   lastRenderMs: number;
   avgRenderMs: number;
   fps: number;
+  measuredRefreshHz: number;
+  frameBudgetMs: number;
+  inputEventHz: number;
+  hardwareDisplaySyncActive: boolean;
   compositeWidth: number;
   compositeHeight: number;
   previewScale: number;
@@ -440,6 +444,98 @@ export function formatBytesCompact(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+// ---------- Adaptive Hardware Display Sync Monitor ----------
+
+/**
+ * Measures real requestAnimationFrame intervals (dt >= 1.0ms) without hardcoding,
+ * dynamically determining actual hardware refresh rates (e.g. 60Hz, 75Hz, 120Hz, 144Hz, 240Hz, 360Hz, 720Hz).
+ * Never fabricates 720Hz on lower-refresh hardware.
+ */
+export class DisplaySyncMonitor {
+  private lastRafTs = 0;
+  private intervalSamples: number[] = [];
+  private measuredHz = 60;
+  private inputEventCount = 0;
+  private lastInputWindowTs = 0;
+  private measuredInputHz = 0;
+  private rafHandle: number | null = null;
+  private running = false;
+
+  start() {
+    if (this.running || typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') return;
+    this.running = true;
+    this.lastInputWindowTs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+    const tick = (now: number) => {
+      if (!this.running) return;
+      if (this.lastRafTs > 0) {
+        const dt = now - this.lastRafTs;
+        // Accept valid hardware frame deltas between 1.0ms (up to ~1000Hz displays) and 65ms (>15Hz)
+        if (dt >= 0.95 && dt <= 65) {
+          this.intervalSamples.push(dt);
+          if (this.intervalSamples.length > 60) {
+            this.intervalSamples.shift();
+          }
+          if (this.intervalSamples.length >= 10) {
+            const sorted = [...this.intervalSamples].sort((a, b) => a - b);
+            const trimmed = sorted.slice(
+              Math.floor(sorted.length * 0.25),
+              Math.ceil(sorted.length * 0.75)
+            );
+            const avgDt = trimmed.reduce((a, b) => a + b, 0) / trimmed.length;
+            if (avgDt > 0) {
+              const rawHz = 1000 / avgDt;
+              const standardHz = [60, 75, 90, 120, 144, 165, 240, 280, 360, 480, 540, 720];
+              const match = standardHz.find((hz) => Math.abs(rawHz - hz) / hz < 0.05);
+              this.measuredHz = match ?? Math.round(rawHz);
+            }
+          }
+        }
+      }
+      this.lastRafTs = now;
+      this.rafHandle = window.requestAnimationFrame(tick);
+    };
+
+    this.rafHandle = window.requestAnimationFrame(tick);
+  }
+
+  stop() {
+    this.running = false;
+    if (this.rafHandle !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(this.rafHandle);
+      this.rafHandle = null;
+    }
+  }
+
+  recordInputEvent() {
+    this.inputEventCount++;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const elapsed = now - this.lastInputWindowTs;
+    if (elapsed >= 1000) {
+      this.measuredInputHz = Math.round((this.inputEventCount * 1000) / elapsed);
+      this.inputEventCount = 0;
+      this.lastInputWindowTs = now;
+    }
+  }
+
+  getMeasuredRefreshHz(): number {
+    return this.measuredHz;
+  }
+
+  getFrameBudgetMs(): number {
+    return Number((1000 / Math.max(1, this.measuredHz)).toFixed(2));
+  }
+
+  getInputEventHz(): number {
+    return this.measuredInputHz;
+  }
+}
+
+export const displaySyncMonitor = new DisplaySyncMonitor();
+if (typeof window !== 'undefined') {
+  displaySyncMonitor.start();
+}
+
 // ---------- Real Runtime Telemetry & Memory Manager ----------
 
 class PerformanceTelemetryStore {
@@ -481,9 +577,10 @@ class PerformanceTelemetryStore {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (this.lastFrameTs > 0) {
       const dt = now - this.lastFrameTs;
-      if (dt > 8 && dt < 2000) {
-        this.fpsSamples.push(Math.min(120, 1000 / dt));
-        if (this.fpsSamples.length > 20) this.fpsSamples.shift();
+      // Allow high-refresh rates up to 720Hz (dt >= 1.0ms)
+      if (dt >= 1.0 && dt < 2000) {
+        this.fpsSamples.push(Math.min(720, 1000 / dt));
+        if (this.fpsSamples.length > 30) this.fpsSamples.shift();
       }
     }
     this.lastFrameTs = now;
@@ -617,6 +714,10 @@ class PerformanceTelemetryStore {
       lastRenderMs: Number(this.lastRenderMs.toFixed(1)),
       avgRenderMs: Number(avgRenderMs.toFixed(1)),
       fps,
+      measuredRefreshHz: displaySyncMonitor.getMeasuredRefreshHz(),
+      frameBudgetMs: displaySyncMonitor.getFrameBudgetMs(),
+      inputEventHz: displaySyncMonitor.getInputEventHz(),
+      hardwareDisplaySyncActive: true,
       compositeWidth: this.compositeWidth,
       compositeHeight: this.compositeHeight,
       previewScale: this.previewScale,

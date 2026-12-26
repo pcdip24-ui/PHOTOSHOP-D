@@ -79,6 +79,7 @@ import { getCustomShapeById } from '../engine/customShapes';
 import { getShapeBaseLabel, nextNumberedLayerName } from '../engine/layerNaming';
 import {
   computeAdaptivePreviewScale,
+  displaySyncMonitor,
   getProfileBudget,
   perfMetrics,
   resolveEffectiveProfile,
@@ -414,21 +415,39 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     position: number;
     clientX: number;
     clientY: number;
+    guideId?: string;
   } | null>(null);
   const rulerDragGuideRef = useRef(rulerDragGuide);
   rulerDragGuideRef.current = rulerDragGuide;
+  const [guideContextMenu, setGuideContextMenu] = useState<{
+    guideId: string;
+    orientation: 'horizontal' | 'vertical';
+    position: number;
+    locked?: boolean;
+    x: number;
+    y: number;
+  } | null>(null);
   const [straightenLine, setStraightenLine] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   const smoothedPtRef = useRef<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
-    if (!contextMenu) return;
+    if (!contextMenu && !guideContextMenu) return;
     const onPointerDown = (ev: PointerEvent) => {
       const target = ev.target as HTMLElement | null;
-      if (target?.closest('[data-canvas-context-menu="true"]')) return;
+      if (
+        target?.closest('[data-canvas-context-menu="true"]') ||
+        target?.closest('[data-guide-context-menu="true"]')
+      ) {
+        return;
+      }
       setContextMenu(null);
+      setGuideContextMenu(null);
     };
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') setContextMenu(null);
+      if (ev.key === 'Escape') {
+        setContextMenu(null);
+        setGuideContextMenu(null);
+      }
     };
     window.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
@@ -436,13 +455,20 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [contextMenu]);
+  }, [contextMenu, guideContextMenu]);
 
-  const startRulerGuideDrag = (orientation: 'horizontal' | 'vertical', e: React.PointerEvent<HTMLDivElement>) => {
+  const startGuideDrag = (
+    orientation: 'horizontal' | 'vertical',
+    e: React.PointerEvent<HTMLElement>,
+    existingGuideId?: string,
+    initialPosition?: number
+  ) => {
     if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
     flushNudgeSession();
+    setContextMenu(null);
+    setGuideContextMenu(null);
 
     const mapClientToCanvas = (clientX: number, clientY: number): { x: number; y: number } => {
       const canvas = canvasRef.current;
@@ -466,8 +492,19 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     };
 
     const startPt = mapClientToCanvas(e.clientX, e.clientY);
-    const initPos = orientation === 'horizontal' ? Math.round(startPt.y) : Math.round(startPt.x);
-    const initGuide = { orientation, position: initPos, clientX: e.clientX, clientY: e.clientY };
+    const initPos =
+      initialPosition !== undefined
+        ? initialPosition
+        : orientation === 'horizontal'
+        ? Math.round(startPt.y)
+        : Math.round(startPt.x);
+    const initGuide = {
+      orientation,
+      position: initPos,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      guideId: existingGuideId,
+    };
     rulerDragGuideRef.current = initGuide;
     setRulerDragGuide(initGuide);
 
@@ -488,7 +525,13 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       ev.preventDefault();
       const pt = mapClientToCanvas(ev.clientX, ev.clientY);
       const nextPos = cur.orientation === 'horizontal' ? Math.round(pt.y) : Math.round(pt.x);
-      const nextGuide = { orientation: cur.orientation, position: nextPos, clientX: ev.clientX, clientY: ev.clientY };
+      const nextGuide = {
+        orientation: cur.orientation,
+        position: nextPos,
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+        guideId: cur.guideId,
+      };
       rulerDragGuideRef.current = nextGuide;
       setRulerDragGuide(nextGuide);
     };
@@ -501,21 +544,46 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       if (!g) return;
       const curDoc = docRef.current;
       const extent = g.orientation === 'horizontal' ? curDoc.height : curDoc.width;
-      if (g.position >= 0 && g.position <= extent) {
-        onUpdateDocumentRef.current(
-          (d) => ({
-            ...d,
-            guides: [
-              ...d.guides,
-              {
-                id: `guide_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-                orientation: g.orientation,
-                position: g.position,
-              },
-            ],
-          }),
-          'Add Guide'
-        );
+
+      if (g.position < 0 || g.position > extent) {
+        // Dragged off-canvas onto rulers: delete existing guide
+        if (g.guideId) {
+          onUpdateDocumentRef.current(
+            (d) => ({
+              ...d,
+              guides: d.guides.filter((item) => item.id !== g.guideId),
+            }),
+            'Delete Guide'
+          );
+        }
+      } else {
+        // Positioned inside canvas bounds
+        if (g.guideId) {
+          onUpdateDocumentRef.current(
+            (d) => ({
+              ...d,
+              guides: d.guides.map((item) =>
+                item.id === g.guideId ? { ...item, position: g.position } : item
+              ),
+            }),
+            'Move Guide'
+          );
+        } else {
+          onUpdateDocumentRef.current(
+            (d) => ({
+              ...d,
+              guides: [
+                ...d.guides,
+                {
+                  id: `guide_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+                  orientation: g.orientation,
+                  position: g.position,
+                },
+              ],
+            }),
+            'Add Guide'
+          );
+        }
       }
     };
 
@@ -531,6 +599,13 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
     window.addEventListener('keydown', onKeyDown);
+  };
+
+  const startRulerGuideDrag = (
+    orientation: 'horizontal' | 'vertical',
+    e: React.PointerEvent<HTMLDivElement>
+  ) => {
+    startGuideDrag(orientation, e);
   };
 
   // Inline on-canvas typography editor
@@ -3795,12 +3870,28 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     }
 
     if (mode.kind === 'brush' && workingBufferRef.current && lastPtRef.current) {
-      pendingBrushSamplesRef.current.push({
-        x: pt.x,
-        y: pt.y,
-        pressure: e.pressure || 1,
-        tiltX: e.tiltX || 0,
-      });
+      displaySyncMonitor.recordInputEvent();
+      const nativeEv = e.nativeEvent as PointerEvent;
+      const coalescedEvents = typeof nativeEv.getCoalescedEvents === 'function' ? nativeEv.getCoalescedEvents() : [];
+      if (coalescedEvents.length > 1) {
+        for (const ce of coalescedEvents) {
+          const cRaw = clientToCanvas(ce.clientX, ce.clientY);
+          const cPt = snapPoint(cRaw.x, cRaw.y);
+          pendingBrushSamplesRef.current.push({
+            x: cPt.x,
+            y: cPt.y,
+            pressure: ce.pressure || e.pressure || 1,
+            tiltX: ce.tiltX || 0,
+          });
+        }
+      } else {
+        pendingBrushSamplesRef.current.push({
+          x: pt.x,
+          y: pt.y,
+          pressure: e.pressure || 1,
+          tiltX: e.tiltX || 0,
+        });
+      }
       scheduleBrushQueueFlush();
     }
   };
@@ -4748,36 +4839,81 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
             return (
               <>
                 {preferences.guidesAndGrids.showGuides &&
-                  doc.guides.map((g) => (
-                    <div
-                      key={g.id}
-                      data-guide-id={g.id}
-                      data-guide-orientation={g.orientation}
-                      data-guide-position={g.position}
-                      className="absolute pointer-events-none"
-                      style={
-                        g.orientation === 'horizontal'
-                          ? {
-                              left: -spanPad,
-                              right: -spanPad,
-                              top: g.position - steadyThickness / 2,
-                              height: steadyThickness,
-                              backgroundColor: guideColor,
-                              boxShadow: `0 0 0 ${steadyHalo}px rgba(0, 0, 0, 0.55)`,
-                              zIndex: 25,
-                            }
-                          : {
-                              top: -spanPad,
-                              bottom: -spanPad,
-                              left: g.position - steadyThickness / 2,
-                              width: steadyThickness,
-                              backgroundColor: guideColor,
-                              boxShadow: `0 0 0 ${steadyHalo}px rgba(0, 0, 0, 0.55)`,
-                              zIndex: 25,
-                            }
-                      }
-                    />
-                  ))}
+                  doc.guides.map((g) => {
+                    const isDraggingThis = rulerDragGuide?.guideId === g.id;
+                    const hitThickness = Math.max(16, Math.round(16 * invZoom));
+                    return (
+                      <div
+                        key={g.id}
+                        data-guide-id={g.id}
+                        data-guide-orientation={g.orientation}
+                        data-guide-position={g.position}
+                        title={`Guide: ${formatRulerTick(g.position, g.orientation === 'horizontal' ? doc.height : doc.width)}${g.locked ? ' [Locked]' : ' — Click & drag to move or drag off canvas to delete'}`}
+                        onPointerDown={(e) => {
+                          if (e.button === 0 && !g.locked) {
+                            startGuideDrag(g.orientation, e, g.id, g.position);
+                          }
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setGuideContextMenu({
+                            guideId: g.id,
+                            orientation: g.orientation,
+                            position: g.position,
+                            locked: g.locked,
+                            x: e.clientX,
+                            y: e.clientY,
+                          });
+                        }}
+                        className={`group absolute select-none pointer-events-auto ${
+                          isDraggingThis ? 'opacity-20' : ''
+                        }`}
+                        style={
+                          g.orientation === 'horizontal'
+                            ? {
+                                left: -spanPad,
+                                right: -spanPad,
+                                top: g.position - hitThickness / 2,
+                                height: hitThickness,
+                                cursor: g.locked ? 'not-allowed' : 'row-resize',
+                                zIndex: 25,
+                              }
+                            : {
+                                top: -spanPad,
+                                bottom: -spanPad,
+                                left: g.position - hitThickness / 2,
+                                width: hitThickness,
+                                cursor: g.locked ? 'not-allowed' : 'col-resize',
+                                zIndex: 25,
+                              }
+                        }
+                      >
+                        <div
+                          className="absolute pointer-events-none transition-colors group-hover:bg-[#38bdf8] group-hover:opacity-100"
+                          style={
+                            g.orientation === 'horizontal'
+                              ? {
+                                  left: 0,
+                                  right: 0,
+                                  top: (hitThickness - steadyThickness) / 2,
+                                  height: steadyThickness,
+                                  backgroundColor: g.locked ? '#f59e0b' : guideColor,
+                                  boxShadow: `0 0 0 ${steadyHalo}px rgba(0, 0, 0, 0.55)`,
+                                }
+                              : {
+                                  top: 0,
+                                  bottom: 0,
+                                  left: (hitThickness - steadyThickness) / 2,
+                                  width: steadyThickness,
+                                  backgroundColor: g.locked ? '#f59e0b' : guideColor,
+                                  boxShadow: `0 0 0 ${steadyHalo}px rgba(0, 0, 0, 0.55)`,
+                                }
+                          }
+                        />
+                      </div>
+                    );
+                  })}
                 {rulerDragGuide && (
                   <div
                     data-ruler-drag-guide={rulerDragGuide.orientation}
@@ -5561,6 +5697,79 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
           </div>
         );
       })()}
+
+      {/* Photoshop Guide Context Menu (Lock, Delete, Clear Guides) */}
+      {guideContextMenu && (
+        <div
+          data-guide-context-menu="true"
+          className="fixed z-[960] w-48 bg-[#2d2d2d] border border-[#444444] rounded shadow-2xl py-1 text-[12px] text-[#e0e0e0] select-none"
+          style={{
+            left: Math.min(window.innerWidth - 200, guideContextMenu.x),
+            top: Math.min(window.innerHeight - 180, guideContextMenu.y),
+          }}
+        >
+          <div className="px-3 py-1 font-semibold text-[11px] text-[#9ca3af] border-b border-[#3e3e3e]">
+            Guide ({guideContextMenu.orientation}):{' '}
+            {formatRulerTick(
+              guideContextMenu.position,
+              guideContextMenu.orientation === 'horizontal' ? doc.height : doc.width
+            )}
+          </div>
+          <button
+            type="button"
+            className="w-full px-3 py-1.5 text-left hover:bg-[#3875d7] hover:text-white transition-none"
+            onClick={() => {
+              const targetId = guideContextMenu.guideId;
+              onUpdateDocument(
+                (d) => ({
+                  ...d,
+                  guides: d.guides.map((g) =>
+                    g.id === targetId ? { ...g, locked: !g.locked } : g
+                  ),
+                }),
+                'Toggle Guide Lock'
+              );
+              setGuideContextMenu(null);
+            }}
+          >
+            {guideContextMenu.locked ? 'Unlock Guide' : 'Lock Guide'}
+          </button>
+          <button
+            type="button"
+            className="w-full px-3 py-1.5 text-left text-red-400 hover:bg-[#3875d7] hover:text-white transition-none"
+            onClick={() => {
+              const targetId = guideContextMenu.guideId;
+              onUpdateDocument(
+                (d) => ({
+                  ...d,
+                  guides: d.guides.filter((g) => g.id !== targetId),
+                }),
+                'Delete Guide'
+              );
+              setGuideContextMenu(null);
+            }}
+          >
+            Delete Guide
+          </button>
+          <div className="my-1 border-t border-[#444444]" />
+          <button
+            type="button"
+            className="w-full px-3 py-1.5 text-left hover:bg-[#3875d7] hover:text-white transition-none"
+            onClick={() => {
+              onUpdateDocument(
+                (d) => ({
+                  ...d,
+                  guides: [],
+                }),
+                'Clear All Guides'
+              );
+              setGuideContextMenu(null);
+            }}
+          >
+            Clear All Guides
+          </button>
+        </div>
+      )}
     </div>
   );
 };

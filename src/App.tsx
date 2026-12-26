@@ -143,6 +143,7 @@ import {
 } from './utils/licenseManager';
 import { checkRemoteLicenseKeyStatus, subscribeToRemoteLicenseKey } from './utils/licenseCloudSync';
 import { WarpTextModal } from './components/WarpTextModal';
+import { LayerDropPosition, reorderLayers } from './engine/layerReorder';
 import { VerificationMatrixModal } from './components/VerificationMatrixModal';
 import { PerformanceMonitorModal } from './components/PerformanceMonitorModal';
 import { CloudStorageModal } from './components/CloudStorageModal';
@@ -2859,6 +2860,16 @@ export default function App() {
     [updateDocument]
   );
 
+  const handleReorderLayers = useCallback(
+    (dragIds: string[], targetId: string, position: LayerDropPosition) => {
+      updateDocument((d) => ({
+        ...d,
+        layers: reorderLayers(d.layers, dragIds, targetId, position),
+      }), 'Reorder Layers');
+    },
+    [updateDocument]
+  );
+
   const handleFlattenImage = useCallback(() => {
     if (!activeDoc) return;
     const canvas = document.createElement('canvas');
@@ -5085,6 +5096,7 @@ export default function App() {
           onDeleteLayer={handleDeleteLayer}
           onDuplicateLayer={handleDuplicateLayer}
           onMoveLayerOrder={handleMoveLayerOrder}
+          onReorderLayers={handleReorderLayers}
           onAddMask={(id, invert) => handleAddLayerMask(id, Boolean(invert))}
           onOpenLayerStyles={(id, tab) => openLayerStylesModal(id, tab)}
           onCopyLayerStyle={(id) => {
@@ -5527,7 +5539,48 @@ export default function App() {
             };
             updateDocument((d) => ({ ...d, layers: [...d.layers, layer], activeLayerId: id }), name);
           }}
-          onAddPixelLayerFromUrl={() => {}}
+          onAddPixelLayerFromUrl={(name, dataUrl) => {
+            const img = new Image();
+            img.onload = () => {
+              const canvas = document.createElement('canvas');
+              canvas.width = img.width;
+              canvas.height = img.height;
+              const ctx = canvas.getContext('2d');
+              if (!ctx) return;
+              ctx.drawImage(img, 0, 0);
+              const id = `layer_ai_pixel_${Date.now()}`;
+              const newLayer: Layer = {
+                id,
+                name,
+                type: 'pixel',
+                visible: true,
+                locked: false,
+                opacity: 100,
+                fillOpacity: 100,
+                blendMode: 'normal',
+                parentId: null,
+                clippingMask: false,
+                transform: {
+                  ...defaultTransform(),
+                  x: Math.round((activeDoc.width - img.width) / 2),
+                  y: Math.round((activeDoc.height - img.height) / 2),
+                },
+                pixels: {
+                  data: ctx.getImageData(0, 0, img.width, img.height).data,
+                  width: img.width,
+                  height: img.height,
+                },
+                styles: {},
+              };
+              updateDocument((d) => ({
+                ...d,
+                layers: [...d.layers, newLayer],
+                activeLayerId: id,
+              }), `AI Pixel Layer: ${name}`);
+              notify(`Created layer: ${name}`);
+            };
+            img.src = dataUrl;
+          }}
         />
       )}
 

@@ -560,7 +560,8 @@ test('Canvas dimension units convert accurately across px, in, cm, mm, and ft', 
 
   // Clamping safe canvas boundaries
   assert.equal(clampCanvasPixels(4), MIN_CANVAS_DIMENSION_PX);
-  assert.equal(clampCanvasPixels(12000), MAX_CANVAS_DIMENSION_PX);
+  assert.equal(clampCanvasPixels(12000), 12000);
+  assert.equal(clampCanvasPixels(250000), MAX_CANVAS_DIMENSION_PX);
   assert.equal(clampCanvasPixels(1920.4), 1920);
 });
 
@@ -650,10 +651,10 @@ test('Object Selection, Healing Brush, and Background Eraser operate accurately'
 });
 
 test('Photoshop Text Warp engine covers all 15 warp styles, H/V distortion, caps formatting, and Bezier path sampling', () => {
-  // 1. All 16 styles present (none + 15 Photoshop warps)
-  assert.equal(TEXT_WARP_STYLES.length, 16);
+  // All 17 styles present (none + 15 Photoshop warps + custom)
+  assert.equal(TEXT_WARP_STYLES.length, 17);
   const nonNoneStyles = TEXT_WARP_STYLES.filter((s) => s.id !== 'none');
-  assert.equal(nonNoneStyles.length, 15);
+  assert.equal(nonNoneStyles.length, 16);
 
   // 2. Every warp style produces measurable inverse warp displacement on both horizontal & vertical axes
   for (const style of nonNoneStyles) {

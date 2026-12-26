@@ -347,6 +347,20 @@ export const PerformanceMonitorModal: React.FC<PerformanceMonitorModalProps> = (
                 <span className="font-mono text-white">{snap.lastRenderMs} ms / {snap.avgRenderMs} ms ({snap.fps} FPS)</span>
               </div>
               <div className="flex justify-between text-[11px]">
+                <span className="text-[#9ca3af]">Hardware Display Sync</span>
+                <span className="font-mono text-cyan-300">
+                  {snap.measuredRefreshHz} Hz ({snap.frameBudgetMs} ms budget)
+                </span>
+              </div>
+              {snap.inputEventHz > 0 && (
+                <div className="flex justify-between text-[11px]">
+                  <span className="text-[#9ca3af]">Input Sampling Rate</span>
+                  <span className="font-mono text-emerald-300">
+                    {snap.inputEventHz} Hz (Coalesced Drain Active)
+                  </span>
+                </div>
+              )}
+              <div className="flex justify-between text-[11px]">
                 <span className="text-[#9ca3af]">Composite Preview</span>
                 <span className="font-mono text-white">
                   {snap.compositeWidth > 0 ? `${snap.compositeWidth}×${snap.compositeHeight} (${Math.round(snap.previewScale * 100)}%)` : 'Idle'}

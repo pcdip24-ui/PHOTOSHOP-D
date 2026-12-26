@@ -273,7 +273,8 @@ export type TextWarpType =
   | 'fisheye'
   | 'inflate'
   | 'squeeze'
-  | 'twist';
+  | 'twist'
+  | 'custom';
 
 export interface TextData {
   text: string;
@@ -466,6 +467,7 @@ export interface Guide {
   id: string;
   orientation: 'horizontal' | 'vertical';
   position: number; // px
+  locked?: boolean;
 }
 
 export interface SliceRect {

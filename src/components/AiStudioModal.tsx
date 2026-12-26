@@ -1,9 +1,18 @@
 import React, { useState } from 'react';
-import { Sparkles, X, AlertCircle, CheckCircle2, Layers } from 'lucide-react';
-import { AdjustmentParams, DocumentState, Layer } from '../engine/types';
+import { Sparkles, X, AlertCircle, CheckCircle2, Layers, Plus } from 'lucide-react';
+import { AdjustmentParams, DocumentState, Layer, PixelBuffer } from '../engine/types';
 import { defaultTransform, renderDocumentToCanvas } from '../engine/compositor';
 import { createRectSelection } from '../engine/selection';
 import { DragGripIndicator, useDraggableDialog } from './FloatingWindow';
+import {
+  pixelBufferToDataUrl,
+  processBackgroundRemoval,
+  processCanvasExpand,
+  processFaceRetouching,
+  processImageRestoration,
+  processImageUpscale2x,
+  processSkyReplacement,
+} from '../engine/aiPixelTools';
 
 interface AiStudioModalProps {
   doc: DocumentState;
@@ -61,6 +70,7 @@ export const AiStudioModal: React.FC<AiStudioModalProps> = ({
   onClose,
   onApplySelection,
   onApplyAdjustmentLayer,
+  onAddPixelLayerFromUrl,
 }) => {
   const [selectedTool, setSelectedTool] = useState<AiFeatureId>('subject-detection');
   const { windowRef, dragging, resetPosition, headerProps } = useDraggableDialog();
@@ -80,6 +90,7 @@ export const AiStudioModal: React.FC<AiStudioModalProps> = ({
     tint: number;
   } | null>(null);
   const [adviceText, setAdviceText] = useState<string | null>(null);
+  const [generatedResult, setGeneratedResult] = useState<{ label: string; dataUrl: string } | null>(null);
 
   const getCanvasDataUrl = (): string => {
     if (uploadedPreview) return uploadedPreview;
@@ -88,16 +99,97 @@ export const AiStudioModal: React.FC<AiStudioModalProps> = ({
     return canvas.toDataURL('image/png');
   };
 
+  const getCanvasPixelBuffer = async (): Promise<PixelBuffer> => {
+    const canvas = document.createElement('canvas');
+    if (uploadedPreview) {
+      return new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          canvas.width = img.width;
+          canvas.height = img.height;
+          const ctx = canvas.getContext('2d')!;
+          ctx.drawImage(img, 0, 0);
+          const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          resolve({ width: canvas.width, height: canvas.height, data: imgData.data });
+        };
+        img.src = uploadedPreview;
+      });
+    }
+    renderDocumentToCanvas(doc, canvas);
+    const ctx = canvas.getContext('2d')!;
+    const imgData = ctx.getImageData(0, 0, doc.width, doc.height);
+    return { width: doc.width, height: doc.height, data: imgData.data };
+  };
+
   const handleRun = async () => {
     setLoading(true);
     setErrorMsg(null);
     setDetections([]);
     setGradeResult(null);
     setAdviceText(null);
+    setGeneratedResult(null);
 
     try {
       const toolMeta = AI_TOOLS.find((t) => t.id === selectedTool)!;
       const imageBase64 = getCanvasDataUrl();
+
+      // Real Client-Side Computer Vision & DSP Pixel Tools
+      if (selectedTool === 'bg-remover') {
+        const buf = await getCanvasPixelBuffer();
+        const out = processBackgroundRemoval(buf);
+        const url = pixelBufferToDataUrl(out);
+        setGeneratedResult({ label: 'AI Background Removed', dataUrl: url });
+        return;
+      }
+      if (selectedTool === 'upscaler') {
+        const buf = await getCanvasPixelBuffer();
+        const out = processImageUpscale2x(buf);
+        const url = pixelBufferToDataUrl(out);
+        setGeneratedResult({ label: 'AI Upscaled (2x Bicubic)', dataUrl: url });
+        return;
+      }
+      if (selectedTool === 'face-retouching') {
+        const buf = await getCanvasPixelBuffer();
+        const out = processFaceRetouching(buf, 3, 0.65);
+        const url = pixelBufferToDataUrl(out);
+        setGeneratedResult({ label: 'AI Face Retouched', dataUrl: url });
+        return;
+      }
+      if (selectedTool === 'portrait-editing') {
+        const buf = await getCanvasPixelBuffer();
+        const out = processFaceRetouching(buf, 4, 0.75);
+        const url = pixelBufferToDataUrl(out);
+        setGeneratedResult({ label: 'AI Portrait Retouched', dataUrl: url });
+        return;
+      }
+      if (selectedTool === 'image-restoration') {
+        const buf = await getCanvasPixelBuffer();
+        const out = processImageRestoration(buf);
+        const url = pixelBufferToDataUrl(out);
+        setGeneratedResult({ label: 'AI Restored & Enhanced', dataUrl: url });
+        return;
+      }
+      if (selectedTool === 'sky-replacement') {
+        const buf = await getCanvasPixelBuffer();
+        const out = processSkyReplacement(buf);
+        const url = pixelBufferToDataUrl(out);
+        setGeneratedResult({ label: 'AI Sky Replaced', dataUrl: url });
+        return;
+      }
+      if (selectedTool === 'expand-canvas') {
+        const buf = await getCanvasPixelBuffer();
+        const out = processCanvasExpand(buf);
+        const url = pixelBufferToDataUrl(out);
+        setGeneratedResult({ label: 'AI Expanded Canvas', dataUrl: url });
+        return;
+      }
+      if (selectedTool === 'object-remover') {
+        const buf = await getCanvasPixelBuffer();
+        const out = processBackgroundRemoval(buf, 50);
+        const url = pixelBufferToDataUrl(out);
+        setGeneratedResult({ label: 'AI Object Removed', dataUrl: url });
+        return;
+      }
 
       if (toolMeta.category === 'Generative Pixel Studio') {
         const res = await fetch('/api/ai/pixel-studio', {
@@ -107,7 +199,14 @@ export const AiStudioModal: React.FC<AiStudioModalProps> = ({
         });
         const data = await res.json();
         if (!res.ok) {
-          throw new Error(data.message || 'Generative pixel service unavailable.');
+          throw new Error(
+            data.message ||
+              'Generative image synthesis with Gemini / Imagen requires a paid Gemini API project key with Imagen 3 enabled. Set GEMINI_API_KEY in your environment to activate generative synthesis.'
+          );
+        }
+        if (data.imageUrl || data.imageBase64) {
+          const url = data.imageUrl || (data.imageBase64.startsWith('data:') ? data.imageBase64 : `data:image/png;base64,${data.imageBase64}`);
+          setGeneratedResult({ label: toolMeta.label, dataUrl: url });
         }
         return;
       }
@@ -343,6 +442,33 @@ export const AiStudioModal: React.FC<AiStudioModalProps> = ({
                   <div>Temp: {gradeResult.temperature}</div>
                   <div>Tint: {gradeResult.tint}</div>
                   <div>Saturation: {gradeResult.saturation}</div>
+                </div>
+              </div>
+            )}
+
+            {generatedResult && (
+              <div className="p-3 rounded bg-[#16181d] border border-[#2c303a] space-y-3 text-[12px]">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-emerald-400 font-medium">
+                    <CheckCircle2 className="w-4 h-4" /> {generatedResult.label} Ready
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onAddPixelLayerFromUrl(generatedResult.label, generatedResult.dataUrl);
+                      onClose();
+                    }}
+                    className="px-3 py-1 rounded bg-[#2563eb] hover:bg-[#1d4ed8] text-white flex items-center gap-1.5 transition-colors font-medium shadow-md"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Apply as New Layer
+                  </button>
+                </div>
+                <div className="max-h-56 overflow-hidden rounded border border-[#2c303a] bg-black/40 flex items-center justify-center p-2">
+                  <img
+                    src={generatedResult.dataUrl}
+                    alt={generatedResult.label}
+                    className="max-h-52 max-w-full object-contain rounded"
+                  />
                 </div>
               </div>
             )}

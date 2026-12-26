@@ -22,6 +22,7 @@ export const TEXT_WARP_STYLES: WarpStyleOption[] = [
   { id: 'inflate', label: 'Inflate' },
   { id: 'squeeze', label: 'Squeeze' },
   { id: 'twist', label: 'Twist' },
+  { id: 'custom', label: 'Custom Warp' },
 ];
 
 export type FontCategory =
@@ -696,6 +697,18 @@ function evalInverseWarpInto(
       const sinA = Math.sin(-angle);
       su = u * cosA - v * sinA;
       sv = u * sinA + v * cosA;
+      break;
+    }
+
+    case 'custom': {
+      // Photoshop Custom Warp: Dual harmonic asymmetric envelope with cubic swell & curvature
+      const uc = Math.max(-1.5, Math.min(1.5, u));
+      const vc = Math.max(-1.5, Math.min(1.5, v));
+      const wave1 = Math.sin(uc * Math.PI * 0.95);
+      const wave2 = Math.cos(vc * Math.PI * 0.85);
+      const swell = 1 + k * 0.45 * (1 - uc * uc * 0.5);
+      sv = (v + k * (wave1 * 0.65 + wave2 * 0.25 * uc)) / Math.max(0.2, swell);
+      su = (u - k * 0.18 * wave2) / Math.max(0.25, 1 + k * 0.22 * vc);
       break;
     }
   }

@@ -1097,13 +1097,19 @@ export function drawTextOnContext(
 
   // Render unwarped text into padded offscreen buffer, apply Photoshop 2D envelope warp, and cache result
   const rect = measureLocalTextRect(ctx, textData);
-  const padX = Math.ceil(Math.max(rect.width * 0.5, rect.height * 1.1, outlineWidth ?? 0, shadowBlur ?? 0, 32));
-  const padY = Math.ceil(Math.max(rect.height * 1.5, rect.width * 0.55, outlineWidth ?? 0, shadowBlur ?? 0, 48));
-  const bufW = Math.min(3200, Math.max(16, Math.ceil(rect.width + padX * 2)));
-  const bufH = Math.min(3200, Math.max(16, Math.ceil(rect.height + padY * 2)));
+  const rawW = Math.max(16, rect.width);
+  const rawH = Math.max(16, rect.height);
+  const rawPadX = Math.ceil(Math.max(rawW * 0.65, rawH * 1.25, (outlineWidth ?? 0) * 2, (shadowBlur ?? 0) * 2, 48));
+  const rawPadY = Math.ceil(Math.max(rawH * 1.6, rawW * 0.65, (outlineWidth ?? 0) * 2, (shadowBlur ?? 0) * 2, 64));
+  const fullW = Math.ceil(rawW + rawPadX * 2);
+  const fullH = Math.ceil(rawH + rawPadY * 2);
+  const maxDim = Math.max(fullW, fullH);
+  const warpScale = maxDim > 2048 ? 2048 / maxDim : 1;
+  const bufW = Math.max(16, Math.round(fullW * warpScale));
+  const bufH = Math.max(16, Math.round(fullH * warpScale));
 
   const warpKey = [
-    bufW, bufH, rect.x.toFixed(1), rect.y.toFixed(1), rect.width.toFixed(1), rect.height.toFixed(1),
+    bufW, bufH, warpScale.toFixed(4), rect.x.toFixed(1), rect.y.toFixed(1), rect.width.toFixed(1), rect.height.toFixed(1),
     textData.text, textData.fontFamily, fontSize, textData.fontWeight, textData.italic ? 1 : 0,
     textData.underline ? 1 : 0, textData.strikethrough ? 1 : 0, textData.superscript ? 1 : 0, textData.subscript ? 1 : 0,
     letterSpacing, textData.lineHeight,
@@ -1126,17 +1132,24 @@ export function drawTextOnContext(
     const sCtx = scratch.getContext('2d', { willReadFrequently: true })!;
     sCtx.clearRect(0, 0, bufW, bufH);
     sCtx.save();
-    sCtx.translate(padX - rect.x, padY - rect.y);
+    if (warpScale !== 1) {
+      sCtx.scale(warpScale, warpScale);
+    }
+    sCtx.translate(rawPadX - rect.x, rawPadY - rect.y);
     renderUnwarpedTextInternal(sCtx, textData);
     sCtx.restore();
 
     const img = sCtx.getImageData(0, 0, bufW, bufH);
+    const boxCenterX = (rawPadX + rawW / 2) * warpScale;
+    const boxCenterY = (rawPadY + rawH / 2) * warpScale;
+    const halfW = (rawW / 2) * warpScale;
+    const halfH = (rawH / 2) * warpScale;
     const warped = warpTextBuffer(
       { width: bufW, height: bufH, data: img.data },
-      padX + rect.width / 2,
-      padY + rect.height / 2,
-      rect.width / 2,
-      rect.height / 2,
+      boxCenterX,
+      boxCenterY,
+      halfW,
+      halfH,
       warp,
       warpBend,
       warpH,
@@ -1161,7 +1174,7 @@ export function drawTextOnContext(
   }
 
   ctx.save();
-  ctx.drawImage(cachedWarp, rect.x - padX, rect.y - padY);
+  ctx.drawImage(cachedWarp, rect.x - rawPadX, rect.y - rawPadY, fullW, fullH);
   ctx.restore();
 }
 

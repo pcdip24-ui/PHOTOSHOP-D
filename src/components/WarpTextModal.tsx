@@ -27,6 +27,7 @@ const WARP_ICONS: Record<TextWarpType, string> = {
   inflate: 'M4 8 Q12 3 20 8 Q23 12 20 16 Q12 21 4 16 Q1 12 4 8',
   squeeze: 'M3 6 Q12 11 21 6 M3 18 Q12 13 21 18',
   twist: 'M4 15 C8 6, 16 18, 20 9',
+  custom: 'M3 14 C7 6, 11 20, 15 8 C18 16, 21 10, 21 10',
 };
 
 export const WarpTextModal: React.FC<WarpTextModalProps> = ({
@@ -35,6 +36,10 @@ export const WarpTextModal: React.FC<WarpTextModalProps> = ({
   onCancel,
   onApply,
 }) => {
+  const initialRef = useRef(initial);
+  const onLivePreviewRef = useRef(onLivePreview);
+  onLivePreviewRef.current = onLivePreview;
+
   const [warp, setWarp] = useState<TextWarpType>(initial.warp ?? 'none');
   const [warpAxis, setWarpAxis] = useState<'horizontal' | 'vertical'>(initial.warpAxis ?? 'horizontal');
   const [warpBend, setWarpBend] = useState<number>(initial.warpBend ?? 50);
@@ -56,14 +61,15 @@ export const WarpTextModal: React.FC<WarpTextModalProps> = ({
     previewRafRef.current = window.requestAnimationFrame(() => {
       previewRafRef.current = null;
       if (previewEnabled) {
-        onLivePreview({ warp, warpAxis, warpBend, warpH, warpV });
+        onLivePreviewRef.current({ warp, warpAxis, warpBend, warpH, warpV });
       } else {
-        onLivePreview({
-          warp: initial.warp ?? 'none',
-          warpAxis: initial.warpAxis ?? 'horizontal',
-          warpBend: initial.warpBend ?? 50,
-          warpH: initial.warpH ?? 0,
-          warpV: initial.warpV ?? 0,
+        const init = initialRef.current;
+        onLivePreviewRef.current({
+          warp: init.warp ?? 'none',
+          warpAxis: init.warpAxis ?? 'horizontal',
+          warpBend: init.warpBend ?? 50,
+          warpH: init.warpH ?? 0,
+          warpV: init.warpV ?? 0,
         });
       }
     });
@@ -73,7 +79,7 @@ export const WarpTextModal: React.FC<WarpTextModalProps> = ({
         previewRafRef.current = null;
       }
     };
-  }, [warp, warpAxis, warpBend, warpH, warpV, previewEnabled, initial, onLivePreview]);
+  }, [warp, warpAxis, warpBend, warpH, warpV, previewEnabled]);
 
   const disabledSliders = warp === 'none' && warpH === 0 && warpV === 0;
 

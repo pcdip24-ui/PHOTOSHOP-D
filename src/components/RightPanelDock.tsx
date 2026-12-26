@@ -135,6 +135,7 @@ interface RightPanelDockProps {
   onDeleteLayer: (id: string) => void;
   onDuplicateLayer: (id: string) => void;
   onMoveLayerOrder: (id: string, dir: 'up' | 'down') => void;
+  onReorderLayers?: (dragIds: string[], targetId: string, position: 'above' | 'below' | 'into') => void;
   onAddMask: (id: string, invert?: boolean) => void;
   onOpenLayerStyles: (id: string, tab?: LayerStyleSectionId) => void;
   onCopyLayerStyle?: (id: string) => void;
@@ -310,6 +311,7 @@ const RightPanelDockInner: React.FC<RightPanelDockProps> = ({
   onDeleteLayer,
   onDuplicateLayer,
   onMoveLayerOrder,
+  onReorderLayers,
   onAddMask,
   onOpenLayerStyles,
   onCopyLayerStyle,
@@ -350,6 +352,8 @@ const RightPanelDockInner: React.FC<RightPanelDockProps> = ({
   const [dragPanelId, setDragPanelId] = useState<PanelId | null>(null);
   const [layerQuery, setLayerQuery] = useState('');
   const [layerScrollTop, setLayerScrollTop] = useState(0);
+  const [draggedLayerIds, setDraggedLayerIds] = useState<string[] | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ id: string; position: 'above' | 'below' | 'into' } | null>(null);
   const [layerCtxMenu, setLayerCtxMenu] = useState<{ layerId: string; x: number; y: number } | null>(null);
   const [renamingLayerId, setRenamingLayerId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -2741,18 +2745,35 @@ const RightPanelDockInner: React.FC<RightPanelDockProps> = ({
 
               return (
                 <div
-                  className="max-h-64 overflow-y-auto divide-y divide-[#252830]"
+                  className="max-h-64 overflow-y-auto divide-y divide-[#252830] transition-colors"
                   onScroll={
                     VIRTUALIZE
                       ? (e) => setLayerScrollTop(e.currentTarget.scrollTop)
                       : undefined
                   }
+                  onDragOver={(e) => {
+                    if (!draggedLayerIds || draggedLayerIds.length === 0) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                  }}
+                  onDrop={(e) => {
+                    if (draggedLayerIds && displayLayers.length > 0) {
+                      const bottomLayer = displayLayers[displayLayers.length - 1];
+                      if (!draggedLayerIds.includes(bottomLayer.id)) {
+                        onReorderLayers?.(draggedLayerIds, bottomLayer.id, 'below');
+                      }
+                    }
+                    setDraggedLayerIds(null);
+                    setDropTarget(null);
+                  }}
                 >
                   {topPad > 0 && <div aria-hidden="true" style={{ height: topPad }} />}
                   {visibleSlice.map((layer, localIdx) => {
                     const index = startIdx + localIdx;
                     const isPrimarySelected = layer.id === doc.activeLayerId;
                 const isSelected = isPrimarySelected || selectedLayerIds.includes(layer.id);
+                const isBeingDragged = draggedLayerIds?.includes(layer.id);
+                const isTarget = dropTarget?.id === layer.id && !isBeingDragged;
                 const layerHasFx = hasActiveLayerStyles(layer.styles);
                 const activeEffects = layerHasFx ? getActiveStyleLabels(layer.styles) : [];
                 const fxExpanded = expandedFxLayers[layer.id] !== false && activeEffects.length > 0;
@@ -2768,9 +2789,62 @@ const RightPanelDockInner: React.FC<RightPanelDockProps> = ({
                   outerGlow: 'outer-glow',
                   dropShadow: 'drop-shadow',
                 };
+                let dropTargetClass = '';
+                if (isTarget) {
+                  if (dropTarget?.position === 'above') {
+                    dropTargetClass = 'relative before:content-[\'\'] before:absolute before:left-0 before:right-0 before:top-0 before:h-[2px] before:bg-[#38bdf8] before:z-30 before:shadow-[0_0_8px_#38bdf8]';
+                  } else if (dropTarget?.position === 'below') {
+                    dropTargetClass = 'relative after:content-[\'\'] after:absolute after:left-0 after:right-0 after:bottom-0 after:h-[2px] after:bg-[#38bdf8] after:z-30 after:shadow-[0_0_8px_#38bdf8]';
+                  } else if (dropTarget?.position === 'into') {
+                    dropTargetClass = 'ring-2 ring-inset ring-[#38bdf8] bg-[#0284c7]/30';
+                  }
+                }
                 return (
-                  <div key={layer.id}>
+                  <div key={layer.id} className={dropTargetClass}>
                     <div
+                      draggable={!renamingLayerId}
+                      onDragStart={(e) => {
+                        const moving = selectedLayerIds.includes(layer.id) && selectedLayerIds.length > 1
+                          ? selectedLayerIds
+                          : [layer.id];
+                        setDraggedLayerIds(moving);
+                        e.dataTransfer.setData('text/plain', JSON.stringify({ layerIds: moving }));
+                        e.dataTransfer.effectAllowed = 'move';
+                      }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (!draggedLayerIds || draggedLayerIds.includes(layer.id)) return;
+                        e.dataTransfer.dropEffect = 'move';
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const ratio = (e.clientY - rect.top) / rect.height;
+                        if (layer.type === 'group' && ratio >= 0.25 && ratio <= 0.75) {
+                          setDropTarget({ id: layer.id, position: 'into' });
+                        } else if (ratio < 0.5) {
+                          setDropTarget({ id: layer.id, position: 'above' });
+                        } else {
+                          setDropTarget({ id: layer.id, position: 'below' });
+                        }
+                      }}
+                      onDragLeave={(e) => {
+                        e.stopPropagation();
+                        if (dropTarget?.id === layer.id) {
+                          setDropTarget(null);
+                        }
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (draggedLayerIds && dropTarget && !draggedLayerIds.includes(dropTarget.id)) {
+                          onReorderLayers?.(draggedLayerIds, dropTarget.id, dropTarget.position);
+                        }
+                        setDraggedLayerIds(null);
+                        setDropTarget(null);
+                      }}
+                      onDragEnd={() => {
+                        setDraggedLayerIds(null);
+                        setDropTarget(null);
+                      }}
                       onClick={(e) =>
                         onSelectLayer(layer.id, {
                           shiftKey: e.shiftKey,
@@ -2784,7 +2858,9 @@ const RightPanelDockInner: React.FC<RightPanelDockProps> = ({
                         onSelectLayer(layer.id);
                         setLayerCtxMenu({ layerId: layer.id, x: e.clientX, y: e.clientY });
                       }}
-                      className={`px-2 py-1.5 flex items-center gap-2 cursor-pointer text-[12px] transition-colors ${
+                      className={`px-2 py-1.5 flex items-center gap-2 cursor-grab active:cursor-grabbing text-[12px] transition-colors ${
+                        isBeingDragged ? 'opacity-35 border border-dashed border-[#60a5fa] ' : ''
+                      }${
                         isPrimarySelected
                           ? 'bg-[#2563eb]/25 text-white'
                           : isSelected
