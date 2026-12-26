@@ -628,7 +628,7 @@ function surfaceBlurFast(src: PixelBuffer, radius: number, threshold: number): P
     expLut[i] = Math.exp(-(i << 5) / twoSigmaColor);
   }
   // Subsample large kernels evenly so high radii remain silky smooth and responsive
-  const step = r >= 5 ? 2 : 1;
+  const step = r >= 5 || (r >= 3 && width * height > 1_200_000) ? 2 : 1;
   const wm1 = width - 1;
   const hm1 = height - 1;
   const out = new Uint8ClampedArray(data.length);
@@ -1153,7 +1153,7 @@ export function applyFilterToBuffer(
       const sumB = new Int32Array(levels);
       const wm1 = width - 1;
       const hm1 = height - 1;
-      const step = r >= 4 ? 2 : 1;
+      const step = r >= 4 || (r >= 3 && width * height > 1_200_000) ? 2 : 1;
 
       for (let y = 0; y < height; y++) {
         const innerY = y >= r && y + r <= hm1;

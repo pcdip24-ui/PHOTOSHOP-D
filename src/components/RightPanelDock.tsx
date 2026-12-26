@@ -69,6 +69,7 @@ import {
 } from '../engine/adjustments';
 import { hexToRgb, rgbToCmyk, rgbToHex, rgbToHsl, rgbToLab, hslToRgb, cmykToRgb } from '../engine/color';
 import { PHOTOSHOP_DEFAULT_SWATCHES, PHOTOSHOP_RECENT_COLORS } from '../engine/storage';
+import { runHistogramInWorker } from '../engine/workerClient';
 
 export type PanelId =
   | 'navigator'
@@ -340,6 +341,7 @@ const RightPanelDockInner: React.FC<RightPanelDockProps> = ({
   const [mixerOutChannel, setMixerOutChannel] = useState<'r' | 'g' | 'b'>('r');
   const [dragPanelId, setDragPanelId] = useState<PanelId | null>(null);
   const [layerQuery, setLayerQuery] = useState('');
+  const [layerScrollTop, setLayerScrollTop] = useState(0);
   const [layerCtxMenu, setLayerCtxMenu] = useState<{ layerId: string; x: number; y: number } | null>(null);
   const [renamingLayerId, setRenamingLayerId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -455,13 +457,14 @@ const RightPanelDockInner: React.FC<RightPanelDockProps> = ({
     );
   }, [compositeCanvasRef, compositeVersion, doc.width, doc.height, doc.zoom, doc.panX, doc.panY, visiblePanels]);
 
-  // Live RGB/Luminance Histogram drawn from downsampled 160x100 composite (fast even on 4K canvases)
+  // Live RGB/Luminance Histogram drawn from downsampled 160x100 composite off the main thread via Worker Pool
   useEffect(() => {
     if (!visiblePanels.includes('info') || !histCanvasRef.current || !compositeCanvasRef.current) return;
+    let cancelled = false;
     const timer = window.setTimeout(() => {
       const srcCanvas = compositeCanvasRef.current;
       const c = histCanvasRef.current;
-      if (!srcCanvas || !c) return;
+      if (!srcCanvas || !c || cancelled) return;
       if (!histScratchRef.current) {
         histScratchRef.current = document.createElement('canvas');
         histScratchRef.current.width = 160;
@@ -475,29 +478,41 @@ const RightPanelDockInner: React.FC<RightPanelDockProps> = ({
       hCtx.clearRect(0, 0, scratch.width, scratch.height);
       hCtx.drawImage(srcCanvas, 0, 0, scratch.width, scratch.height);
       const img = hCtx.getImageData(0, 0, scratch.width, scratch.height);
-      const hist = computeHistogram({ width: scratch.width, height: scratch.height, data: img.data });
 
-      ctx.clearRect(0, 0, c.width, c.height);
+      void runHistogramInWorker(
+        { width: scratch.width, height: scratch.height, data: img.data },
+        () => cancelled
+      ).then((hist) => {
+        if (!hist || cancelled || !histCanvasRef.current) return;
+        const targetCtx = histCanvasRef.current.getContext('2d');
+        if (!targetCtx) return;
+        const cw = histCanvasRef.current.width;
+        const ch = histCanvasRef.current.height;
+        targetCtx.clearRect(0, 0, cw, ch);
 
-      const drawChannel = (arr: Uint32Array, color: string) => {
-        ctx.fillStyle = color;
-        ctx.beginPath();
-        ctx.moveTo(0, c.height);
-        for (let x = 0; x < 256; x++) {
-          const px = (x / 255) * c.width;
-          const h = Math.min(c.height, (arr[x] / hist.maxCount) * c.height);
-          ctx.lineTo(px, c.height - h);
-        }
-        ctx.lineTo(c.width, c.height);
-        ctx.closePath();
-        ctx.fill();
-      };
-      drawChannel(hist.r, 'rgba(239,68,68,0.45)');
-      drawChannel(hist.g, 'rgba(34,197,94,0.45)');
-      drawChannel(hist.b, 'rgba(59,130,246,0.45)');
-      drawChannel(hist.l, 'rgba(241,245,249,0.55)');
+        const drawChannel = (arr: Uint32Array, color: string) => {
+          targetCtx.fillStyle = color;
+          targetCtx.beginPath();
+          targetCtx.moveTo(0, ch);
+          for (let x = 0; x < 256; x++) {
+            const px = (x / 255) * cw;
+            const h = Math.min(ch, (arr[x] / hist.maxCount) * ch);
+            targetCtx.lineTo(px, ch - h);
+          }
+          targetCtx.lineTo(cw, ch);
+          targetCtx.closePath();
+          targetCtx.fill();
+        };
+        drawChannel(hist.r, 'rgba(239,68,68,0.45)');
+        drawChannel(hist.g, 'rgba(34,197,94,0.45)');
+        drawChannel(hist.b, 'rgba(59,130,246,0.45)');
+        drawChannel(hist.l, 'rgba(241,245,249,0.55)');
+      });
     }, 65);
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [compositeCanvasRef, compositeVersion, visiblePanels]);
 
   // Live Brush stroke preview
@@ -2594,10 +2609,38 @@ const RightPanelDockInner: React.FC<RightPanelDockProps> = ({
               )}
             </div>
 
-            {/* Layer List */}
-            <div className="max-h-64 overflow-y-auto divide-y divide-[#252830]">
-              {displayLayers.map((layer, index) => {
-                const isPrimarySelected = layer.id === doc.activeLayerId;
+            {/* Layer List (automatically virtualized when 25+ layers to keep low-end PCs silky smooth) */}
+            {(() => {
+              const VIRTUALIZE = displayLayers.length > 25;
+              const ROW_HEIGHT = 38;
+              const VIEWPORT_H = 256;
+              const OVERSCAN = 6;
+              const startIdx = VIRTUALIZE
+                ? Math.max(0, Math.floor(layerScrollTop / ROW_HEIGHT) - OVERSCAN)
+                : 0;
+              const endIdx = VIRTUALIZE
+                ? Math.min(
+                    displayLayers.length,
+                    Math.ceil((layerScrollTop + VIEWPORT_H) / ROW_HEIGHT) + OVERSCAN
+                  )
+                : displayLayers.length;
+              const topPad = VIRTUALIZE ? startIdx * ROW_HEIGHT : 0;
+              const bottomPad = VIRTUALIZE ? Math.max(0, (displayLayers.length - endIdx) * ROW_HEIGHT) : 0;
+              const visibleSlice = displayLayers.slice(startIdx, endIdx);
+
+              return (
+                <div
+                  className="max-h-64 overflow-y-auto divide-y divide-[#252830]"
+                  onScroll={
+                    VIRTUALIZE
+                      ? (e) => setLayerScrollTop(e.currentTarget.scrollTop)
+                      : undefined
+                  }
+                >
+                  {topPad > 0 && <div aria-hidden="true" style={{ height: topPad }} />}
+                  {visibleSlice.map((layer, localIdx) => {
+                    const index = startIdx + localIdx;
+                    const isPrimarySelected = layer.id === doc.activeLayerId;
                 const isSelected = isPrimarySelected || selectedLayerIds.includes(layer.id);
                 const layerHasFx = hasActiveLayerStyles(layer.styles);
                 const activeEffects = layerHasFx ? getActiveStyleLabels(layer.styles) : [];
@@ -2864,7 +2907,10 @@ const RightPanelDockInner: React.FC<RightPanelDockProps> = ({
                   </div>
                 );
               })}
-            </div>
+                  {bottomPad > 0 && <div aria-hidden="true" style={{ height: bottomPad }} />}
+                </div>
+              );
+            })()}
 
             {layerCtxMenu && (
               <div

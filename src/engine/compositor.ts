@@ -22,6 +22,9 @@ import {
 import { rasterizeVectorMaskToAlpha } from './cropAndVector';
 import { canUseTranslationInvariantCache, computeLayerStylePadding } from './nudge';
 import { getCustomShapeById } from './customShapes';
+import { cloneLayersStructural, cloneStylesFast } from './historyManager';
+import { perfMetrics } from './performanceEngine';
+import { gpuColorProcessor } from './webglCompositor';
 
 function drawPatternFillOnContext(
   ctx: CanvasRenderingContext2D,
@@ -107,12 +110,117 @@ interface CachedLayerCanvasEntry {
   drawOffsetX: number;
   drawOffsetY: number;
   translateCached: boolean;
+  bytes: number;
+  lastUsed: number;
 }
 const styledLayerCanvasCache = new Map<string, CachedLayerCanvasEntry>();
+let styledLayerCacheBytes = 0;
+let styledCacheTick = 1;
 const warpedTextCanvasCache = new Map<string, HTMLCanvasElement>();
+const maskAlphaCanvasCache = new WeakMap<PixelBuffer, { version: number; canvas: HTMLCanvasElement }>();
+const vectorMaskAlphaCanvasCache = new Map<string, HTMLCanvasElement>();
 const objIdentityMap = new WeakMap<object, number>();
 let nextObjIdentityId = 1;
 let _scratchLayerCanvas: HTMLCanvasElement | null = null;
+
+function setStyledCacheEntry(layerId: string, entry: CachedLayerCanvasEntry): void {
+  const prev = styledLayerCanvasCache.get(layerId);
+  if (prev) {
+    styledLayerCacheBytes -= prev.bytes;
+    styledLayerCanvasCache.delete(layerId);
+  }
+  styledLayerCanvasCache.set(layerId, entry);
+  styledLayerCacheBytes += entry.bytes;
+
+  const snap = perfMetrics.getSnapshot();
+  const maxEntries = snap.budget.maxCachedLayers;
+  const maxBytes = snap.budget.maxCacheBytesMb * 1024 * 1024;
+  while (
+    styledLayerCanvasCache.size > 1 &&
+    (styledLayerCanvasCache.size > maxEntries || styledLayerCacheBytes > maxBytes)
+  ) {
+    // Evict least-recently-used entry instead of wiping the whole cache
+    let oldestKey: string | null = null;
+    let oldestTick = Infinity;
+    for (const [k, v] of styledLayerCanvasCache.entries()) {
+      if (k !== layerId && v.lastUsed < oldestTick) {
+        oldestTick = v.lastUsed;
+        oldestKey = k;
+      }
+    }
+    if (!oldestKey) break;
+    const evicted = styledLayerCanvasCache.get(oldestKey);
+    if (evicted) {
+      styledLayerCacheBytes = Math.max(0, styledLayerCacheBytes - evicted.bytes);
+      evicted.canvas.width = 0;
+      evicted.canvas.height = 0;
+    }
+    styledLayerCanvasCache.delete(oldestKey);
+  }
+  perfMetrics.recordCacheStats(styledLayerCanvasCache.size, styledLayerCacheBytes);
+}
+
+export function clearCompositorCaches(): number {
+  let freed = styledLayerCacheBytes;
+  for (const entry of styledLayerCanvasCache.values()) {
+    entry.canvas.width = 0;
+    entry.canvas.height = 0;
+  }
+  styledLayerCanvasCache.clear();
+  styledLayerCacheBytes = 0;
+
+  for (const c of warpedTextCanvasCache.values()) {
+    freed += c.width * c.height * 4;
+    c.width = 0;
+    c.height = 0;
+  }
+  warpedTextCanvasCache.clear();
+
+  for (const c of vectorMaskAlphaCanvasCache.values()) {
+    freed += c.width * c.height * 4;
+    c.width = 0;
+    c.height = 0;
+  }
+  vectorMaskAlphaCanvasCache.clear();
+
+  if (_scratchLayerCanvas) {
+    freed += _scratchLayerCanvas.width * _scratchLayerCanvas.height * 4;
+    _scratchLayerCanvas.width = 0;
+    _scratchLayerCanvas.height = 0;
+    _scratchLayerCanvas = null;
+  }
+  if (_dragBelowCanvas) {
+    freed += _dragBelowCanvas.width * _dragBelowCanvas.height * 4;
+    _dragBelowCanvas.width = 0;
+    _dragBelowCanvas.height = 0;
+    _dragBelowCanvas = null;
+  }
+  if (_dragAboveCanvas) {
+    freed += _dragAboveCanvas.width * _dragAboveCanvas.height * 4;
+    _dragAboveCanvas.width = 0;
+    _dragAboveCanvas.height = 0;
+    _dragAboveCanvas = null;
+  }
+  if (_dragMovingCanvas) {
+    freed += _dragMovingCanvas.width * _dragMovingCanvas.height * 4;
+    _dragMovingCanvas.width = 0;
+    _dragMovingCanvas.height = 0;
+    _dragMovingCanvas = null;
+  }
+  if (_dragProxyCanvas) {
+    freed += _dragProxyCanvas.width * _dragProxyCanvas.height * 4;
+    _dragProxyCanvas.width = 0;
+    _dragProxyCanvas.height = 0;
+    _dragProxyCanvas = null;
+  }
+  _lastDragBelowSig = '';
+  _lastDragAboveSig = '';
+  gpuColorProcessor.dispose();
+  perfMetrics.recordCacheStats(0, 0);
+  return freed;
+}
+
+perfMetrics.registerCleanupHook(clearCompositorCaches);
 
 function getObjectIdentityId(obj: object | undefined | null): number {
   if (!obj) return 0;
@@ -250,7 +358,7 @@ export function cloneLayer(layer: Layer): Layer {
       : undefined,
     adjustment: layer.adjustment ? { ...layer.adjustment, curvePoints: layer.adjustment.curvePoints?.map((p) => ({ ...p })) } : undefined,
     fill: layer.fill ? { ...layer.fill } : undefined,
-    styles: JSON.parse(JSON.stringify(layer.styles)),
+    styles: cloneStylesFast(layer.styles),
     smartSource: layer.smartSource
       ? {
           ...layer.smartSource,
@@ -266,23 +374,7 @@ export function cloneLayers(layers: Layer[]): Layer[] {
 
 // Lightweight structural-sharing history snapshot: avoids cloning multi-MB immutable PixelBuffers on every history step
 export function cloneLayersForHistory(layers: Layer[]): Layer[] {
-  return layers.map((layer) => ({
-    ...layer,
-    transform: { ...layer.transform },
-    vectorMask: layer.vectorMask ? layer.vectorMask.map((p) => ({ ...p })) : undefined,
-    text: layer.text ? { ...layer.text } : undefined,
-    shape: layer.shape
-      ? {
-          ...layer.shape,
-          points: layer.shape.points ? layer.shape.points.map((p) => ({ ...p })) : undefined,
-        }
-      : undefined,
-    adjustment: layer.adjustment
-      ? { ...layer.adjustment, curvePoints: layer.adjustment.curvePoints?.map((p) => ({ ...p })) }
-      : undefined,
-    fill: layer.fill ? { ...layer.fill } : undefined,
-    styles: JSON.parse(JSON.stringify(layer.styles)),
-  }));
+  return cloneLayersStructural(layers);
 }
 
 export function mapBlendMode(mode: BlendMode): GlobalCompositeOperation {
@@ -380,28 +472,45 @@ export function renderMaskThumbnail(mask: PixelBuffer, target: HTMLCanvasElement
   ctx.putImageData(img, 0, 0);
 }
 
+function getMaskAlphaCanvas(mask: PixelBuffer): HTMLCanvasElement {
+  const ver = bufferVersionCache.get(mask) ?? 0;
+  const cached = maskAlphaCanvasCache.get(mask);
+  if (cached && cached.version === ver && cached.canvas.width === mask.width && cached.canvas.height === mask.height) {
+    return cached.canvas;
+  }
+  const c = cached?.canvas ?? document.createElement('canvas');
+  if (c.width !== mask.width) c.width = mask.width;
+  if (c.height !== mask.height) c.height = mask.height;
+  const ctx = c.getContext('2d')!;
+  const img = ctx.createImageData(mask.width, mask.height);
+  const dst = img.data;
+  const src = mask.data;
+  const total = mask.width * mask.height;
+  for (let p = 0; p < total; p++) {
+    const k = p * 4;
+    dst[k] = 255;
+    dst[k + 1] = 255;
+    dst[k + 2] = 255;
+    dst[k + 3] = src[k];
+  }
+  ctx.putImageData(img, 0, 0);
+  maskAlphaCanvasCache.set(mask, { version: ver, canvas: c });
+  return c;
+}
+
 function applyMaskToCanvas(
   ctx: CanvasRenderingContext2D,
   mask: PixelBuffer,
   width: number,
   height: number
 ): void {
-  const imgData = ctx.getImageData(0, 0, width, height);
-  const d = imgData.data;
-  const m = mask.data;
-  const mw = mask.width;
-  const mh = mask.height;
-
-  for (let y = 0; y < height; y++) {
-    const sy = Math.min(mh - 1, y);
-    for (let x = 0; x < width; x++) {
-      const sx = Math.min(mw - 1, x);
-      const maskVal = m[(sy * mw + sx) * 4] / 255;
-      const p = (y * width + x) * 4;
-      d[p + 3] = clampByte(d[p + 3] * maskVal);
-    }
-  }
-  ctx.putImageData(imgData, 0, 0);
+  const alphaCanvas = getMaskAlphaCanvas(mask);
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'destination-in';
+  ctx.drawImage(alphaCanvas, 0, 0, mask.width, mask.height, 0, 0, width, height);
+  ctx.restore();
 }
 
 function applyVectorMaskToCanvas(
@@ -411,23 +520,40 @@ function applyVectorMaskToCanvas(
   height: number
 ): void {
   if (!layer.vectorMask || layer.vectorMask.length < 3 || layer.vectorMaskEnabled === false) return;
-  const alpha = rasterizeVectorMaskToAlpha(
-    width,
-    height,
-    layer.vectorMask,
-    layer.vectorMaskClosed !== false,
-    Boolean(layer.vectorMaskInverted),
-    layer.vectorMaskFeather ?? 0
-  );
-  const imgData = ctx.getImageData(0, 0, width, height);
-  const d = imgData.data;
-  for (let p = 0; p < width * height; p++) {
-    const k = p * 4;
-    if (d[k + 3] > 0) {
-      d[k + 3] = clampByte((d[k + 3] * alpha[p]) / 255);
+  const closed = layer.vectorMaskClosed !== false;
+  const inverted = Boolean(layer.vectorMaskInverted);
+  const feather = layer.vectorMaskFeather ?? 0;
+  const key = `${getObjectIdentityId(layer.vectorMask)}|${width}x${height}|${closed ? 1 : 0}|${inverted ? 1 : 0}|${feather}`;
+  let alphaCanvas = vectorMaskAlphaCanvasCache.get(key);
+  if (!alphaCanvas) {
+    const alpha = rasterizeVectorMaskToAlpha(width, height, layer.vectorMask, closed, inverted, feather);
+    alphaCanvas = document.createElement('canvas');
+    alphaCanvas.width = width;
+    alphaCanvas.height = height;
+    const aCtx = alphaCanvas.getContext('2d')!;
+    const img = aCtx.createImageData(width, height);
+    const dst = img.data;
+    const total = width * height;
+    for (let p = 0; p < total; p++) {
+      const k = p * 4;
+      dst[k] = 255;
+      dst[k + 1] = 255;
+      dst[k + 2] = 255;
+      dst[k + 3] = alpha[p];
     }
+    aCtx.putImageData(img, 0, 0);
+    if (vectorMaskAlphaCanvasCache.size >= 48) {
+      const oldest = vectorMaskAlphaCanvasCache.keys().next().value;
+      if (oldest !== undefined) vectorMaskAlphaCanvasCache.delete(oldest);
+    }
+    vectorMaskAlphaCanvasCache.set(key, alphaCanvas);
   }
-  ctx.putImageData(imgData, 0, 0);
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'destination-in';
+  ctx.drawImage(alphaCanvas, 0, 0);
+  ctx.restore();
 }
 
 function drawShapeOnContext(ctx: CanvasRenderingContext2D, shape: ShapeData): void {
@@ -1591,17 +1717,31 @@ export function renderDocumentToCanvas(
     baseCanvas?: HTMLCanvasElement | null;
     imageSmoothingQuality?: 'low' | 'medium' | 'high';
     imageSmoothingEnabled?: boolean;
+    useGpuColorMode?: boolean;
+    previewScale?: number;
   } = {}
 ): void {
   const { width, height, layers } = doc;
-  if (targetCanvas.width !== width) targetCanvas.width = width;
-  if (targetCanvas.height !== height) targetCanvas.height = height;
+  const hasAdjustment = layers.some((l) => l.visible && l.type === 'adjustment' && l.adjustment);
+  const pScale =
+    !hasAdjustment && options.previewScale && options.previewScale > 0 && options.previewScale < 1
+      ? options.previewScale
+      : 1;
+  const outW = Math.max(1, Math.round(width * pScale));
+  const outH = Math.max(1, Math.round(height * pScale));
+  if (targetCanvas.width !== outW) targetCanvas.width = outW;
+  if (targetCanvas.height !== outH) targetCanvas.height = outH;
 
-  const mainCtx = targetCanvas.getContext('2d', { willReadFrequently: true });
+  const mainCtx = targetCanvas.getContext('2d');
   if (!mainCtx) return;
+  mainCtx.save();
+  mainCtx.setTransform(1, 0, 0, 1, 0, 0);
   mainCtx.imageSmoothingEnabled = options.imageSmoothingEnabled ?? true;
   mainCtx.imageSmoothingQuality = options.imageSmoothingQuality ?? 'high';
-  mainCtx.clearRect(0, 0, width, height);
+  mainCtx.clearRect(0, 0, outW, outH);
+  if (pScale !== 1) {
+    mainCtx.scale(pScale, pScale);
+  }
 
   const canUseBase = Boolean(
     options.baseCanvas &&
@@ -1705,6 +1845,7 @@ export function renderDocumentToCanvas(
     let drawY = 0;
     const cachedEntry = canUseLayerCache ? styledLayerCanvasCache.get(layer.id) : undefined;
     if (cachedEntry && cachedEntry.sig === layerSig) {
+      cachedEntry.lastUsed = styledCacheTick++;
       sourceToDraw = cachedEntry.canvas;
       if (cachedEntry.translateCached) {
         drawX = layer.transform.x + cachedEntry.drawOffsetX;
@@ -1725,7 +1866,7 @@ export function renderDocumentToCanvas(
             return c;
           })()
         : getScratchLayerCanvas(bufW, bufH);
-      const tCtx = targetLayerCanvas.getContext('2d', { willReadFrequently: true })!;
+      const tCtx = targetLayerCanvas.getContext('2d')!;
       tCtx.imageSmoothingEnabled = options.imageSmoothingEnabled ?? true;
       tCtx.imageSmoothingQuality = options.imageSmoothingQuality ?? 'high';
       tCtx.clearRect(0, 0, bufW, bufH);
@@ -1790,28 +1931,27 @@ export function renderDocumentToCanvas(
       }
 
       if (clipBase && clipBase.pixels) {
-        const curData = tCtx.getImageData(0, 0, bufW, bufH);
-        const base = clipBase.pixels;
-        for (let y = 0; y < bufH; y++) {
-          const sy = Math.min(base.height - 1, y);
-          for (let x = 0; x < bufW; x++) {
-            const sx = Math.min(base.width - 1, x);
-            const baseAlpha = base.data[(sy * base.width + sx) * 4 + 3] / 255;
-            const p = (y * bufW + x) * 4;
-            curData.data[p + 3] = clampByte(curData.data[p + 3] * baseAlpha);
-          }
+        const clipCanvas = getCachedCanvasForBuffer(clipBase.pixels);
+        tCtx.save();
+        tCtx.globalAlpha = 1;
+        tCtx.globalCompositeOperation = 'destination-in';
+        if (useTranslateCache) {
+          tCtx.translate(-offX, -offY);
         }
-        tCtx.putImageData(curData, 0, 0);
+        applyTransformMatrix(tCtx, clipBase.transform, clipBase.pixels.width / 2, clipBase.pixels.height / 2);
+        tCtx.drawImage(clipCanvas, 0, 0);
+        tCtx.restore();
       }
 
       if (canUseLayerCache) {
-        if (styledLayerCanvasCache.size > 64) styledLayerCanvasCache.clear();
-        styledLayerCanvasCache.set(layer.id, {
+        setStyledCacheEntry(layer.id, {
           sig: layerSig,
           canvas: targetLayerCanvas,
           drawOffsetX: offX,
           drawOffsetY: offY,
           translateCached: useTranslateCache,
+          bytes: bufW * bufH * 4,
+          lastUsed: styledCacheTick++,
         });
       }
       sourceToDraw = targetLayerCanvas;
@@ -1836,24 +1976,37 @@ export function renderDocumentToCanvas(
     mainCtx.restore();
   }
 
+  mainCtx.restore();
+
   if (!options.skipColorMode && (doc.colorMode !== 'RGB' || doc.softProofing)) {
-    const imgData = mainCtx.getImageData(0, 0, width, height);
-    const d = imgData.data;
-    for (let i = 0; i < d.length; i += 4) {
-      if (d[i + 3] === 0) continue;
-      if (doc.colorMode === 'Grayscale') {
-        const g = clampByte(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
-        d[i] = g;
-        d[i + 1] = g;
-        d[i + 2] = g;
-      } else if (doc.colorMode === 'CMYK' || doc.softProofing) {
-        const packed = simulateCmykGamutPacked(d[i], d[i + 1], d[i + 2]);
-        d[i] = (packed >> 16) & 255;
-        d[i + 1] = (packed >> 8) & 255;
-        d[i + 2] = packed & 255;
+    const modeKind: 'Grayscale' | 'CMYK' = doc.colorMode === 'Grayscale' ? 'Grayscale' : 'CMYK';
+    // Fast GPU WebGL2 shader path avoids stalling CPU on 8-17MP print banners/posters
+    const usedGpu =
+      options.useGpuColorMode !== false &&
+      gpuColorProcessor.applyToCanvas(targetCanvas, modeKind);
+
+    if (!usedGpu) {
+      const imgData = mainCtx.getImageData(0, 0, outW, outH);
+      const d = imgData.data;
+      if (modeKind === 'Grayscale') {
+        for (let i = 0; i < d.length; i += 4) {
+          if (d[i + 3] === 0) continue;
+          const g = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
+          d[i] = g;
+          d[i + 1] = g;
+          d[i + 2] = g;
+        }
+      } else {
+        for (let i = 0; i < d.length; i += 4) {
+          if (d[i + 3] === 0) continue;
+          const packed = simulateCmykGamutPacked(d[i], d[i + 1], d[i + 2]);
+          d[i] = (packed >> 16) & 255;
+          d[i + 1] = (packed >> 8) & 255;
+          d[i + 2] = packed & 255;
+        }
       }
+      mainCtx.putImageData(imgData, 0, 0);
     }
-    mainCtx.putImageData(imgData, 0, 0);
   }
 }
 
@@ -1863,19 +2016,79 @@ export interface LayerDragCanvases {
   movingCanvas: HTMLCanvasElement;
   movingOffsetX: number;
   movingOffsetY: number;
+  movingScale: number;
   aboveCanvas: HTMLCanvasElement | null;
+  previewScale: number;
   opacity: number;
   blendMode: GlobalCompositeOperation;
   hasAdjustmentAbove: boolean;
 }
 
+// Persistent pooled canvases & signature caches so repeated moves, transforms, or nudges start in 0ms with zero GC churn
+let _dragBelowCanvas: HTMLCanvasElement | null = null;
+let _dragAboveCanvas: HTMLCanvasElement | null = null;
+let _dragMovingCanvas: HTMLCanvasElement | null = null;
+let _dragProxyCanvas: HTMLCanvasElement | null = null;
+let _lastDragBelowSig = '';
+let _lastDragAboveSig = '';
+
+function buildLayersSliceSignature(
+  doc: DocumentState,
+  startIdx: number,
+  endIdx: number,
+  previewScale = 1
+): string {
+  const parts: string[] = [`${doc.id}|${doc.width}x${doc.height}|ps:${previewScale.toFixed(3)}|${startIdx}-${endIdx}`];
+  for (let i = startIdx; i <= endIdx; i++) {
+    const l = doc.layers[i];
+    if (!l || !l.visible) continue;
+    const pv = l.pixels ? bufferVersionCache.get(l.pixels) ?? 0 : -1;
+    const mv = l.mask ? bufferVersionCache.get(l.mask) ?? 0 : -1;
+    parts.push(
+      `${l.id}:${l.opacity}:${l.fillOpacity}:${l.blendMode}:${l.clippingMask ? 1 : 0}:` +
+        `${l.transform.x},${l.transform.y},${l.transform.scaleX},${l.transform.scaleY},${l.transform.rotation},${l.transform.skewX},${l.transform.skewY},${l.transform.flipH ? 1 : 0},${l.transform.flipV ? 1 : 0}:` +
+        `p${pv}m${mv}s${getObjectIdentityId(l.styles)}sh${getObjectIdentityId(l.shape)}tx${getObjectIdentityId(l.text)}fl${getObjectIdentityId(l.fill)}ad${getObjectIdentityId(l.adjustment)}`
+    );
+  }
+  return parts.join('|');
+}
+
+function maybeDownscaleMovingCanvas(
+  src: HTMLCanvasElement,
+  preferProxy?: boolean,
+  baseScale = 1
+): { canvas: HTMLCanvasElement; scale: number } {
+  const maxDim = Math.max(src.width, src.height);
+  const autoProxy = maxDim > 2048;
+  if ((!preferProxy && !autoProxy) || maxDim <= 1400) {
+    return { canvas: src, scale: baseScale };
+  }
+  const relScale = Math.min(0.65, 1100 / maxDim);
+  const pw = Math.max(64, Math.round(src.width * relScale));
+  const ph = Math.max(64, Math.round(src.height * relScale));
+  if (!_dragProxyCanvas) _dragProxyCanvas = document.createElement('canvas');
+  if (_dragProxyCanvas.width !== pw) _dragProxyCanvas.width = pw;
+  if (_dragProxyCanvas.height !== ph) _dragProxyCanvas.height = ph;
+  const pCtx = _dragProxyCanvas.getContext('2d');
+  if (!pCtx) return { canvas: src, scale: baseScale };
+  pCtx.imageSmoothingEnabled = true;
+  pCtx.imageSmoothingQuality = 'medium';
+  pCtx.clearRect(0, 0, pw, ph);
+  pCtx.drawImage(src, 0, 0, pw, ph);
+  return { canvas: _dragProxyCanvas, scale: baseScale * relScale };
+}
+
 /**
  * Pre-bakes below / moving / above offscreen canvases once on drag/nudge start so moving
- * or Free-Transforming ANY layer (images, smart objects, shapes, styled/warped text)
+ * or Free-Transforming ANY layer (images, smart objects, shapes, styled/warped text, groups)
  * runs as pure GPU drawImage blits with zero React re-renders, zero style recomputes,
  * and zero edge clipping even when moved past the canvas border and back.
  */
-export function prepareLayerDragCanvases(doc: DocumentState, layerId: string): LayerDragCanvases | null {
+export function prepareLayerDragCanvases(
+  doc: DocumentState,
+  layerId: string,
+  options: { preferDownscaledProxy?: boolean; previewScale?: number } = {}
+): LayerDragCanvases | null {
   const layerIndex = doc.layers.findIndex((l) => l.id === layerId);
   if (layerIndex < 0) return null;
   const layer = doc.layers[layerIndex];
@@ -1884,37 +2097,84 @@ export function prepareLayerDragCanvases(doc: DocumentState, layerId: string): L
   const hasAdjustmentAbove = doc.layers
     .slice(layerIndex + 1)
     .some((l) => l.visible && (l.type === 'adjustment' || l.clippingMask));
-  if (hasAdjustmentAbove || doc.colorMode !== 'RGB' || doc.softProofing) return null;
+  const hasAnyVisibleAdjustment = doc.layers.some((l) => l.visible && l.type === 'adjustment');
+  const pScale =
+    !hasAnyVisibleAdjustment &&
+    options.previewScale &&
+    options.previewScale > 0 &&
+    options.previewScale < 1
+      ? options.previewScale
+      : 1;
+  const targetW = Math.max(1, Math.round(doc.width * pScale));
+  const targetH = Math.max(1, Math.round(doc.height * pScale));
 
-  const belowCanvas = layerIndex > 0 ? document.createElement('canvas') : null;
-  if (belowCanvas) {
-    renderDocumentToCanvas(doc, belowCanvas, { maxLayerIndex: layerIndex - 1, skipColorMode: true });
+  let belowCanvas: HTMLCanvasElement | null = null;
+  const hasVisibleBelow = doc.layers.slice(0, layerIndex).some((l) => l.visible && l.type !== 'group');
+  if (hasVisibleBelow) {
+    if (!_dragBelowCanvas) _dragBelowCanvas = document.createElement('canvas');
+    belowCanvas = _dragBelowCanvas;
+    const belowSig = buildLayersSliceSignature(doc, 0, layerIndex - 1, pScale);
+    if (_lastDragBelowSig !== belowSig || belowCanvas.width !== targetW || belowCanvas.height !== targetH) {
+      renderDocumentToCanvas(doc, belowCanvas, {
+        maxLayerIndex: layerIndex - 1,
+        skipColorMode: true,
+        previewScale: pScale,
+        imageSmoothingQuality: pScale < 1 ? 'medium' : 'high',
+      });
+      _lastDragBelowSig = belowSig;
+    }
   }
 
   let movingCanvas: HTMLCanvasElement;
   let movingOffsetX = 0;
   let movingOffsetY = 0;
+  let movingBaseScale = 1;
 
-  // Populate/reuse the unclipped translation-invariant cached canvas whenever possible
-  const singleDoc: DocumentState = { ...doc, layers: [layer] };
-  const tempCanvas = document.createElement('canvas');
-  renderDocumentToCanvas(singleDoc, tempCanvas, { skipColorMode: true });
-  const cached = styledLayerCanvasCache.get(layer.id);
-  if (cached && cached.translateCached) {
-    movingCanvas = cached.canvas;
-    movingOffsetX = layer.transform.x + cached.drawOffsetX;
-    movingOffsetY = layer.transform.y + cached.drawOffsetY;
+  const existingCached = styledLayerCanvasCache.get(layer.id);
+  if (existingCached && existingCached.translateCached && existingCached.canvas.width > 0 && existingCached.canvas.height > 0) {
+    existingCached.lastUsed = styledCacheTick++;
+    movingCanvas = existingCached.canvas;
+    movingOffsetX = layer.transform.x + existingCached.drawOffsetX;
+    movingOffsetY = layer.transform.y + existingCached.drawOffsetY;
+    movingBaseScale = 1;
   } else {
-    movingCanvas = tempCanvas;
+    if (!_dragMovingCanvas) _dragMovingCanvas = document.createElement('canvas');
+    const singleDoc: DocumentState = { ...doc, layers: [layer] };
+    renderDocumentToCanvas(singleDoc, _dragMovingCanvas, {
+      skipColorMode: true,
+      previewScale: pScale,
+      imageSmoothingQuality: pScale < 1 ? 'medium' : 'high',
+    });
+    const cached = styledLayerCanvasCache.get(layer.id);
+    if (cached && cached.translateCached) {
+      movingCanvas = cached.canvas;
+      movingOffsetX = layer.transform.x + cached.drawOffsetX;
+      movingOffsetY = layer.transform.y + cached.drawOffsetY;
+      movingBaseScale = 1;
+    } else {
+      movingCanvas = _dragMovingCanvas;
+      movingBaseScale = pScale;
+    }
   }
 
-  // Above layers only
+  const scaledMoving = maybeDownscaleMovingCanvas(movingCanvas, options.preferDownscaledProxy, movingBaseScale);
+
   const aboveLayers = doc.layers.slice(layerIndex + 1);
   const hasVisibleAbove = aboveLayers.some((l) => l.visible && l.type !== 'group');
-  const aboveCanvas = hasVisibleAbove ? document.createElement('canvas') : null;
-  if (aboveCanvas) {
-    const aboveDoc: DocumentState = { ...doc, layers: aboveLayers };
-    renderDocumentToCanvas(aboveDoc, aboveCanvas, { skipColorMode: true });
+  let aboveCanvas: HTMLCanvasElement | null = null;
+  if (hasVisibleAbove) {
+    if (!_dragAboveCanvas) _dragAboveCanvas = document.createElement('canvas');
+    aboveCanvas = _dragAboveCanvas;
+    const aboveSig = buildLayersSliceSignature(doc, layerIndex + 1, doc.layers.length - 1, pScale);
+    if (_lastDragAboveSig !== aboveSig || aboveCanvas.width !== targetW || aboveCanvas.height !== targetH) {
+      const aboveDoc: DocumentState = { ...doc, layers: aboveLayers };
+      renderDocumentToCanvas(aboveDoc, aboveCanvas, {
+        skipColorMode: true,
+        previewScale: pScale,
+        imageSmoothingQuality: pScale < 1 ? 'medium' : 'high',
+      });
+      _lastDragAboveSig = aboveSig;
+    }
   }
 
   let parentOpacity = 1;
@@ -1937,13 +2197,115 @@ export function prepareLayerDragCanvases(doc: DocumentState, layerId: string): L
   return {
     layerIndex,
     belowCanvas,
-    movingCanvas,
+    movingCanvas: scaledMoving.canvas,
     movingOffsetX,
     movingOffsetY,
+    movingScale: scaledMoving.scale,
     aboveCanvas,
+    previewScale: pScale,
     opacity,
     blendMode: mapBlendMode(layer.blendMode),
     hasAdjustmentAbove,
+  };
+}
+
+/**
+ * Multi-layer / Group GPU drag compositor: bakes a contiguous group or layer selection
+ * into one cached moving canvas so group moves run at 60fps with zero React re-renders.
+ */
+export function prepareMultiLayerDragCanvases(
+  doc: DocumentState,
+  layerIds: string[],
+  options: { preferDownscaledProxy?: boolean; previewScale?: number } = {}
+): LayerDragCanvases | null {
+  const idSet = new Set(layerIds);
+  const indices: number[] = [];
+  for (let i = 0; i < doc.layers.length; i++) {
+    const l = doc.layers[i];
+    if (idSet.has(l.id) && l.visible && l.type !== 'group' && l.type !== 'adjustment') {
+      indices.push(i);
+    }
+  }
+  if (indices.length === 0) return null;
+  if (indices.length === 1) {
+    return prepareLayerDragCanvases(doc, doc.layers[indices[0]].id, options);
+  }
+
+  const minIdx = indices[0];
+  const maxIdx = indices[indices.length - 1];
+  for (let i = minIdx + 1; i < maxIdx; i++) {
+    const l = doc.layers[i];
+    if (l.visible && l.type !== 'group' && !idSet.has(l.id)) {
+      return null;
+    }
+  }
+
+  const hasAnyVisibleAdjustment = doc.layers.some((l) => l.visible && l.type === 'adjustment');
+  const pScale =
+    !hasAnyVisibleAdjustment &&
+    options.previewScale &&
+    options.previewScale > 0 &&
+    options.previewScale < 1
+      ? options.previewScale
+      : 1;
+  const targetW = Math.max(1, Math.round(doc.width * pScale));
+  const targetH = Math.max(1, Math.round(doc.height * pScale));
+
+  let belowCanvas: HTMLCanvasElement | null = null;
+  const hasVisibleBelow = doc.layers.slice(0, minIdx).some((l) => l.visible && l.type !== 'group');
+  if (hasVisibleBelow) {
+    if (!_dragBelowCanvas) _dragBelowCanvas = document.createElement('canvas');
+    belowCanvas = _dragBelowCanvas;
+    const belowSig = buildLayersSliceSignature(doc, 0, minIdx - 1, pScale);
+    if (_lastDragBelowSig !== belowSig || belowCanvas.width !== targetW || belowCanvas.height !== targetH) {
+      renderDocumentToCanvas(doc, belowCanvas, {
+        maxLayerIndex: minIdx - 1,
+        skipColorMode: true,
+        previewScale: pScale,
+        imageSmoothingQuality: pScale < 1 ? 'medium' : 'high',
+      });
+      _lastDragBelowSig = belowSig;
+    }
+  }
+
+  if (!_dragMovingCanvas) _dragMovingCanvas = document.createElement('canvas');
+  const movingLayers = indices.map((idx) => doc.layers[idx]);
+  renderDocumentToCanvas({ ...doc, layers: movingLayers }, _dragMovingCanvas, {
+    skipColorMode: true,
+    previewScale: pScale,
+    imageSmoothingQuality: pScale < 1 ? 'medium' : 'high',
+  });
+  const scaledMoving = maybeDownscaleMovingCanvas(_dragMovingCanvas, options.preferDownscaledProxy, pScale);
+
+  const aboveLayers = doc.layers.slice(maxIdx + 1);
+  const hasVisibleAbove = aboveLayers.some((l) => l.visible && l.type !== 'group');
+  let aboveCanvas: HTMLCanvasElement | null = null;
+  if (hasVisibleAbove) {
+    if (!_dragAboveCanvas) _dragAboveCanvas = document.createElement('canvas');
+    aboveCanvas = _dragAboveCanvas;
+    const aboveSig = buildLayersSliceSignature(doc, maxIdx + 1, doc.layers.length - 1, pScale);
+    if (_lastDragAboveSig !== aboveSig || aboveCanvas.width !== targetW || aboveCanvas.height !== targetH) {
+      renderDocumentToCanvas({ ...doc, layers: aboveLayers }, aboveCanvas, {
+        skipColorMode: true,
+        previewScale: pScale,
+        imageSmoothingQuality: pScale < 1 ? 'medium' : 'high',
+      });
+      _lastDragAboveSig = aboveSig;
+    }
+  }
+
+  return {
+    layerIndex: minIdx,
+    belowCanvas,
+    movingCanvas: scaledMoving.canvas,
+    movingOffsetX: 0,
+    movingOffsetY: 0,
+    movingScale: scaledMoving.scale,
+    aboveCanvas,
+    previewScale: pScale,
+    opacity: 1,
+    blendMode: 'source-over',
+    hasAdjustmentAbove: aboveLayers.some((l) => l.visible && (l.type === 'adjustment' || l.clippingMask)),
   };
 }
 

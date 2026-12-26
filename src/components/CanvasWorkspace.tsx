@@ -23,10 +23,19 @@ import {
   mapCanvasPointToLayerLocal,
   markPixelBufferDirty,
   prepareLayerDragCanvases,
+  prepareMultiLayerDragCanvases,
   renderDocumentToCanvas,
   renderLayerThumbnail,
   solveLayerPositionForVisualCenter,
 } from '../engine/compositor';
+import {
+  computeRotatedBoundingRect,
+  expandRect,
+  PixelRect,
+  shouldUsePartialBlit,
+  tileTelemetry,
+  unionRects,
+} from '../engine/tileRenderer';
 import {
   strokeBrushLine,
   stampBrushDab,
@@ -67,6 +76,11 @@ import { hexToRgb, rgbToHex } from '../engine/color';
 import { ensureFontLoaded } from '../engine/textWarp';
 import { getCustomShapeById } from '../engine/customShapes';
 import { getShapeBaseLabel, nextNumberedLayerName } from '../engine/layerNaming';
+import {
+  computeAdaptivePreviewScale,
+  perfMetrics,
+  resolveEffectiveProfile,
+} from '../engine/performanceEngine';
 import { ToolOptionsState } from './ToolOptionsBar';
 
 const ContextLayerThumbnail: React.FC<{ layer: Layer; docWidth: number; docHeight: number }> = ({
@@ -328,18 +342,50 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
   const brushCursorGroupRef = useRef<SVGGElement>(null);
 
   const [isDragging, setIsDragging] = useState(false);
+  const isDraggingRef = useRef(false);
   const [spacePressed, setSpacePressed] = useState(false);
   const [altPressed, setAltPressed] = useState(false);
   const [pointerInsideCanvas, setPointerInsideCanvas] = useState(false);
   const [wipePct, setWipePct] = useState(50);
-  const [dragPreviewRect, setDragPreviewRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
-  const [linePreview, setLinePreview] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   const [polyPoints, setPolyPoints] = useState<Array<{ x: number; y: number }>>([]);
   const [hoverPt, setHoverPt] = useState<{ x: number; y: number } | null>(null);
-  const [gradientLine, setGradientLine] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   const [cloneOrigin, setCloneOrigin] = useState<{ x: number; y: number } | null>(null);
   const [selectedSliceId, setSelectedSliceId] = useState<string | null>(null);
   const [selectedAnchor, setSelectedAnchor] = useState<{ pathId: string; idx: number } | null>(null);
+
+  // Zero-React-re-render DOM overlay refs for draw-rect / shape / marquee / gradient dragging
+  const dragPreviewRectRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
+  const linePreviewRef = useRef<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const gradientLineRef = useRef<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const dragOverlayGroupRef = useRef<SVGGElement>(null);
+  const dragLineGroupRef = useRef<SVGGElement>(null);
+  const dragLineBackRef = useRef<SVGLineElement>(null);
+  const dragLineFrontRef = useRef<SVGLineElement>(null);
+  const dragEllipseGroupRef = useRef<SVGGElement>(null);
+  const dragEllipseBackRef = useRef<SVGEllipseElement>(null);
+  const dragEllipseDashRef = useRef<SVGEllipseElement>(null);
+  const dragCustomGroupRef = useRef<SVGSVGElement>(null);
+  const dragCustomBackRef = useRef<SVGPathElement>(null);
+  const dragCustomDashRef = useRef<SVGPathElement>(null);
+  const dragBoxGroupRef = useRef<SVGGElement>(null);
+  const dragRectBackRef = useRef<SVGRectElement>(null);
+  const dragRectDashRef = useRef<SVGRectElement>(null);
+  const dragDimGroupRef = useRef<SVGGElement>(null);
+  const dragDimTextRef = useRef<SVGTextElement>(null);
+  const gradientOverlayGroupRef = useRef<SVGGElement>(null);
+  const gradLineBackRef = useRef<SVGLineElement>(null);
+  const gradLineFrontRef = useRef<SVGLineElement>(null);
+  const gradStartDotRef = useRef<SVGCircleElement>(null);
+  const gradEndDotRef = useRef<SVGCircleElement>(null);
+
+  // Readback cache tied to composite generation (prevents GPU->CPU stalls & avoids willReadFrequently on main canvas)
+  const compositeGenRef = useRef(0);
+  const readbackCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cachedCompositeReadbackRef = useRef<{ gen: number; buf: PixelBuffer } | null>(null);
+  const preferLowEndRef = useRef(false);
+  const effectiveProfile = resolveEffectiveProfile(preferences);
+  preferLowEndRef.current = effectiveProfile === 'low-end';
+  perfMetrics.setPreferences(preferences);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -542,10 +588,27 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     initT: Layer['transform'];
     initBounds: { x: number; y: number; width: number; height: number };
     lastResult: Layer['transform'] | null;
+    lastDirtyRect: PixelRect | null;
   } | null>(null);
 
-  const beginTransformDragCache = (layer: Layer, bounds: { x: number; y: number; width: number; height: number }) => {
-    const canvases = prepareLayerDragCanvases(docRef.current, layer.id);
+  const beginTransformDragCache = (
+    layer: Layer,
+    bounds: { x: number; y: number; width: number; height: number },
+    groupIds?: string[]
+  ) => {
+    const canvas = canvasRef.current;
+    const previewScale = canvas
+      ? Math.min(1, canvas.width / Math.max(1, docRef.current.width))
+      : 1;
+    const opts = {
+      preferDownscaledProxy: preferLowEndRef.current || Math.max(docRef.current.width, docRef.current.height) > 2048,
+      previewScale,
+    };
+    const canvases =
+      groupIds && groupIds.length > 1
+        ? prepareMultiLayerDragCanvases(docRef.current, groupIds, opts)
+        : prepareLayerDragCanvases(docRef.current, layer.id, opts);
+    const pad = Math.max(32, Math.round(Math.max(bounds.width, bounds.height) * 0.12));
     transformDragCacheRef.current = {
       layerId: layer.id,
       layerSnapshot: layer,
@@ -553,6 +616,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       initT: { ...layer.transform },
       initBounds: { ...bounds },
       lastResult: null,
+      lastDirtyRect: expandRect(computeRotatedBoundingRect(bounds, layer.transform.rotation, pad), 8, docRef.current.width, docRef.current.height),
     };
   };
 
@@ -569,27 +633,85 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     if (cache.canvases && canvas) {
       const ctx = canvas.getContext('2d');
       if (ctx) {
-        const { belowCanvas, movingCanvas, movingOffsetX, movingOffsetY, aboveCanvas, opacity, blendMode } = cache.canvases;
+        const tBlit0 = performance.now();
+        compositeGenRef.current++;
+        const docW = Math.max(1, docRef.current.width);
+        const docH = Math.max(1, docRef.current.height);
+        const { belowCanvas, movingCanvas, movingOffsetX, movingOffsetY, movingScale, aboveCanvas, opacity, blendMode } = cache.canvases;
         const { initT, initBounds } = cache;
+        const invScale = movingScale > 0 && movingScale !== 1 ? 1 / movingScale : 1;
+        const drawW = movingCanvas.width * invScale;
+        const drawH = movingCanvas.height * invScale;
+
+        // Compute tight dirty region covering previous + next transformed bounds (partial-canvas repaint!)
+        const movingBoxAtNext: PixelRect =
+          handle === 'move'
+            ? {
+                x: movingOffsetX + (nextT.x - initT.x),
+                y: movingOffsetY + (nextT.y - initT.y),
+                width: drawW,
+                height: drawH,
+              }
+            : nextBounds;
+        const pad = 28;
+        const nextDirty = expandRect(
+          computeRotatedBoundingRect(movingBoxAtNext, nextT.rotation, pad),
+          8,
+          docW,
+          docH
+        );
+        const dirtyUnion = unionRects(cache.lastDirtyRect, nextDirty, docW, docH);
+        const usePartial = Boolean(dirtyUnion && shouldUsePartialBlit(dirtyUnion, docW, docH));
+        cache.lastDirtyRect = nextDirty;
+
         ctx.save();
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'low';
+        const sx = canvas.width / docW;
+        const sy = canvas.height / docH;
+        ctx.setTransform(sx, 0, 0, sy, 0, 0);
+
+        if (usePartial && dirtyUnion) {
+          ctx.beginPath();
+          ctx.rect(dirtyUnion.x, dirtyUnion.y, dirtyUnion.width, dirtyUnion.height);
+          ctx.clip();
+          ctx.clearRect(dirtyUnion.x, dirtyUnion.y, dirtyUnion.width, dirtyUnion.height);
+        } else {
+          ctx.clearRect(0, 0, docW, docH);
+        }
+
         if (belowCanvas) {
-          ctx.drawImage(belowCanvas, 0, 0);
+          if (usePartial && dirtyUnion) {
+            const bSx = belowCanvas.width / docW;
+            const bSy = belowCanvas.height / docH;
+            ctx.drawImage(
+              belowCanvas,
+              dirtyUnion.x * bSx,
+              dirtyUnion.y * bSy,
+              dirtyUnion.width * bSx,
+              dirtyUnion.height * bSy,
+              dirtyUnion.x,
+              dirtyUnion.y,
+              dirtyUnion.width,
+              dirtyUnion.height
+            );
+          } else {
+            ctx.drawImage(belowCanvas, 0, 0, docW, docH);
+          }
         }
 
         ctx.save();
         ctx.globalAlpha = opacity;
         ctx.globalCompositeOperation = blendMode;
         if (handle === 'move') {
-          ctx.drawImage(movingCanvas, movingOffsetX + (nextT.x - initT.x), movingOffsetY + (nextT.y - initT.y));
+          ctx.drawImage(movingCanvas, movingOffsetX + (nextT.x - initT.x), movingOffsetY + (nextT.y - initT.y), drawW, drawH);
         } else if (handle === 'rotate') {
           const cx = initBounds.x + initBounds.width / 2;
           const cy = initBounds.y + initBounds.height / 2;
           const rad = ((nextT.rotation - initT.rotation) * Math.PI) / 180;
           ctx.translate(cx, cy);
           ctx.rotate(rad);
-          ctx.drawImage(movingCanvas, movingOffsetX - cx, movingOffsetY - cy);
+          ctx.drawImage(movingCanvas, movingOffsetX - cx, movingOffsetY - cy, drawW, drawH);
         } else {
           const rsx = nextBounds.width / Math.max(1, initBounds.width);
           const rsy = nextBounds.height / Math.max(1, initBounds.height);
@@ -603,14 +725,37 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
           ctx.rotate(rad);
           ctx.scale(rsx, rsy);
           ctx.rotate(-initRad);
-          ctx.drawImage(movingCanvas, movingOffsetX - icx, movingOffsetY - icy);
+          ctx.drawImage(movingCanvas, movingOffsetX - icx, movingOffsetY - icy, drawW, drawH);
         }
         ctx.restore();
 
         if (aboveCanvas) {
-          ctx.drawImage(aboveCanvas, 0, 0);
+          if (usePartial && dirtyUnion) {
+            const aSx = aboveCanvas.width / docW;
+            const aSy = aboveCanvas.height / docH;
+            ctx.drawImage(
+              aboveCanvas,
+              dirtyUnion.x * aSx,
+              dirtyUnion.y * aSy,
+              dirtyUnion.width * aSx,
+              dirtyUnion.height * aSy,
+              dirtyUnion.x,
+              dirtyUnion.y,
+              dirtyUnion.width,
+              dirtyUnion.height
+            );
+          } else {
+            ctx.drawImage(aboveCanvas, 0, 0, docW, docH);
+          }
         }
         ctx.restore();
+
+        const blitMs = performance.now() - tBlit0;
+        if (usePartial && dirtyUnion) {
+          tileTelemetry.recordPartialBlit(docW, docH, dirtyUnion, blitMs);
+        } else {
+          tileTelemetry.recordFullBlit(docW, docH, blitMs);
+        }
       }
     }
 
@@ -704,17 +849,23 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     if (s.canvases && canvas) {
       const ctx = canvas.getContext('2d');
       if (ctx) {
-        const { belowCanvas, movingCanvas, movingOffsetX, movingOffsetY, aboveCanvas, opacity, blendMode } = s.canvases;
+        compositeGenRef.current++;
+        const { belowCanvas, movingCanvas, movingOffsetX, movingOffsetY, movingScale, aboveCanvas, opacity, blendMode } = s.canvases;
+        const invScale = movingScale > 0 && movingScale !== 1 ? 1 / movingScale : 1;
+        const docW = Math.max(1, docRef.current.width);
+        const docH = Math.max(1, docRef.current.height);
         ctx.save();
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        if (belowCanvas) ctx.drawImage(belowCanvas, 0, 0);
+        const sx = canvas.width / docW;
+        const sy = canvas.height / docH;
+        ctx.setTransform(sx, 0, 0, sy, 0, 0);
+        ctx.clearRect(0, 0, docW, docH);
+        if (belowCanvas) ctx.drawImage(belowCanvas, 0, 0, docW, docH);
         ctx.save();
         ctx.globalAlpha = opacity;
         ctx.globalCompositeOperation = blendMode;
-        ctx.drawImage(movingCanvas, movingOffsetX + s.dx, movingOffsetY + s.dy);
+        ctx.drawImage(movingCanvas, movingOffsetX + s.dx, movingOffsetY + s.dy, movingCanvas.width * invScale, movingCanvas.height * invScale);
         ctx.restore();
-        if (aboveCanvas) ctx.drawImage(aboveCanvas, 0, 0);
+        if (aboveCanvas) ctx.drawImage(aboveCanvas, 0, 0, docW, docH);
         ctx.restore();
       }
     }
@@ -772,7 +923,13 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     let s = nudgeSessionRef.current;
     if (!s || s.docId !== curDoc.id || s.layerId !== layer.id) {
       if (s) flushNudgeSession();
-      const canvases = prepareLayerDragCanvases(curDoc, layer.id);
+      const pScale = canvasRef.current
+        ? Math.min(1, canvasRef.current.width / Math.max(1, curDoc.width))
+        : 1;
+      const canvases = prepareLayerDragCanvases(curDoc, layer.id, {
+        preferDownscaledProxy: preferLowEndRef.current || Math.max(curDoc.width, curDoc.height) > 2048,
+        previewScale: pScale,
+      });
       if (!canvases) {
         return false;
       }
@@ -875,16 +1032,39 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
         }
       : currentDoc;
     const smoothingEnabled = preferences.tools.interpolation !== 'nearest';
+    const effectiveQuality =
+      preferLowEndRef.current && preferences.performance.previewQuality === 'high'
+        ? 'balanced'
+        : preferences.performance.previewQuality;
     const smoothingQuality: ImageSmoothingQuality =
-      preferences.performance.previewQuality === 'draft' || preferences.tools.interpolation === 'nearest'
+      effectiveQuality === 'draft' || preferences.tools.interpolation === 'nearest'
         ? 'low'
-        : preferences.performance.previewQuality === 'balanced' || preferences.tools.interpolation === 'bilinear'
+        : effectiveQuality === 'balanced' || preferences.tools.interpolation === 'bilinear'
           ? 'medium'
           : 'high';
+    const tRender0 = performance.now();
+    const previewScale = computeAdaptivePreviewScale(renderDoc.width, renderDoc.height, preferences);
+    const useGpuColorMode = preferences.performance.gpuAcceleration !== false;
+    tileTelemetry.configure(
+      renderDoc.width,
+      renderDoc.height,
+      perfMetrics.getSnapshot(null).hardware.deviceMemoryGb ?? (preferLowEndRef.current ? 2 : 8)
+    );
     renderDocumentToCanvas(renderDoc, canvas, {
       imageSmoothingEnabled: smoothingEnabled,
       imageSmoothingQuality: smoothingQuality,
+      useGpuColorMode,
+      previewScale,
     });
+    const renderElapsed = performance.now() - tRender0;
+    tileTelemetry.recordFullBlit(renderDoc.width, renderDoc.height, renderElapsed);
+    perfMetrics.recordRender(
+      renderElapsed,
+      canvas.width,
+      canvas.height,
+      canvas.width / Math.max(1, renderDoc.width)
+    );
+    compositeGenRef.current++;
     onCompositeReadyRef.current?.(canvas);
 
     if (beforeAfter && beforeCanvasRef.current && currentDoc.history.length > 0) {
@@ -919,6 +1099,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     splitView,
     inlineTextEdit?.layerId,
     preferences.performance.previewQuality,
+    preferences.performance.performanceMode,
     preferences.tools.interpolation,
   ]);
 
@@ -927,18 +1108,22 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     return isRectangularSelection(doc.selection) ? doc.selection.bounds : null;
   }, [doc.selection]);
 
-  // Render selection outline scanned strictly inside bounds (avoids O(W*H) loop when not needed)
+  // Render selection outline scanned strictly inside bounds (avoids O(W*H) loop and skips zoom rescans)
   useEffect(() => {
     const selCanvas = selectionCanvasRef.current;
     if (!selCanvas) return;
+    // Rectangular selections (including Ctrl+A Select All) use crisp vector SVG marching ants.
+    // Collapse the overlay backing store to 0x0 when idle to save 34MB–138MB+ on large banners/billboards.
+    if (!doc.selection || !doc.selection.bounds || rectSelectionBounds) {
+      if (selCanvas.width !== 0) selCanvas.width = 0;
+      if (selCanvas.height !== 0) selCanvas.height = 0;
+      return;
+    }
     if (selCanvas.width !== doc.width) selCanvas.width = doc.width;
     if (selCanvas.height !== doc.height) selCanvas.height = doc.height;
     const ctx = selCanvas.getContext('2d');
     if (!ctx) return;
     ctx.clearRect(0, 0, doc.width, doc.height);
-
-    // Rectangular selections (including Ctrl+A Select All) use crisp vector SVG marching ants
-    if (!doc.selection || !doc.selection.bounds || rectSelectionBounds) return;
     const { width, height, data, bounds } = doc.selection;
     const x0 = Math.max(0, Math.floor(bounds.x) - 1);
     const y0 = Math.max(0, Math.floor(bounds.y) - 1);
@@ -947,7 +1132,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     const bw = Math.max(1, x1 - x0 + 1);
     const bh = Math.max(1, y1 - y0 + 1);
     const img = ctx.createImageData(bw, bh);
-    const dashShift = Math.max(2, Math.round(3 / Math.max(0.25, Math.min(1, doc.zoom))));
+    const dashShift = 4;
 
     for (let y = y0; y <= y1; y++) {
       for (let x = x0; x <= x1; x++) {
@@ -964,17 +1149,17 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
             data[idx + width] <= 127;
           if (isEdge) {
             const p = ((y - y0) * bw + (x - x0)) * 4;
-            const dash = Math.floor((x + y) / dashShift) % 2 === 0;
+            const dash = ((x + y) >> 2) % 2 === 0;
             img.data[p] = dash ? 255 : 0;
             img.data[p + 1] = dash ? 255 : 0;
             img.data[p + 2] = dash ? 255 : 0;
-            img.data[p + 3] = 255;
+            img.data[p + 3] = dashShift > 0 ? 255 : 255;
           }
         }
       }
     }
     ctx.putImageData(img, x0, y0);
-  }, [doc.selection, doc.width, doc.height, doc.zoom, rectSelectionBounds]);
+  }, [doc.selection, doc.width, doc.height, rectSelectionBounds]);
 
   // Spacebar Hand pan, Alt modifier tracking + Enter to apply Crop
   useEffect(() => {
@@ -1306,6 +1491,11 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     if (!canvas) return;
     const mainCtx = canvas.getContext('2d');
     if (!mainCtx) return;
+    compositeGenRef.current++;
+    const sx = canvas.width / Math.max(1, currentDoc.width);
+    const sy = canvas.height / Math.max(1, currentDoc.height);
+    mainCtx.save();
+    mainCtx.setTransform(sx, 0, 0, sy, 0, 0);
     mainCtx.clearRect(0, 0, currentDoc.width, currentDoc.height);
     if (fast.belowCanvas) mainCtx.drawImage(fast.belowCanvas, 0, 0);
     mainCtx.save();
@@ -1328,6 +1518,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     }
     mainCtx.restore();
     if (fast.aboveCanvas) mainCtx.drawImage(fast.aboveCanvas, 0, 0);
+    mainCtx.restore();
   };
 
   const stampGpuBrushSegment = (lx0: number, ly0: number, lx1: number, ly1: number) => {
@@ -1529,6 +1720,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       } else {
         renderDocumentToCanvas(previewDoc, canvasRef.current);
       }
+      compositeGenRef.current++;
     });
   };
 
@@ -1537,9 +1729,29 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     if (!canvas) return undefined;
     const px = Math.max(0, Math.min(doc.width - 1, Math.round(x)));
     const py = Math.max(0, Math.min(doc.height - 1, Math.round(y)));
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const cached = cachedCompositeReadbackRef.current;
+    if (cached && cached.gen === compositeGenRef.current && cached.buf.width === doc.width && cached.buf.height === doc.height) {
+      const idx = (py * doc.width + px) * 4;
+      const data = cached.buf.data;
+      return { r: data[idx], g: data[idx + 1], b: data[idx + 2], a: data[idx + 3] };
+    }
+    if (!readbackCanvasRef.current) {
+      readbackCanvasRef.current = document.createElement('canvas');
+    }
+    const rb = readbackCanvasRef.current;
+    if (rb.width < 1 || rb.height < 1) {
+      rb.width = 1;
+      rb.height = 1;
+    }
+    const ctx = rb.getContext('2d', { willReadFrequently: true });
     if (!ctx) return undefined;
-    const d = ctx.getImageData(px, py, 1, 1).data;
+    ctx.clearRect(0, 0, 1, 1);
+    const sx = canvas.width / Math.max(1, doc.width);
+    const sy = canvas.height / Math.max(1, doc.height);
+    const readX = Math.max(0, Math.min(canvas.width - 1, Math.round(px * sx)));
+    const readY = Math.max(0, Math.min(canvas.height - 1, Math.round(py * sy)));
+    ctx.drawImage(canvas, readX, readY, 1, 1, 0, 0, 1, 1);
+    const d = ctx.getImageData(0, 0, 1, 1).data;
     return { r: d[0], g: d[1], b: d[2], a: d[3] };
   };
 
@@ -1725,9 +1937,141 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
   const getCompositedPixelBuffer = (): PixelBuffer | null => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
-    const img = canvas.getContext('2d', { willReadFrequently: true })?.getImageData(0, 0, doc.width, doc.height);
-    if (!img) return null;
-    return { width: doc.width, height: doc.height, data: img.data };
+    const cached = cachedCompositeReadbackRef.current;
+    if (cached && cached.gen === compositeGenRef.current && cached.buf.width === doc.width && cached.buf.height === doc.height) {
+      return cached.buf;
+    }
+    if (!readbackCanvasRef.current) {
+      readbackCanvasRef.current = document.createElement('canvas');
+    }
+    const rb = readbackCanvasRef.current;
+    if (rb.width !== doc.width) rb.width = doc.width;
+    if (rb.height !== doc.height) rb.height = doc.height;
+    const ctx = rb.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.clearRect(0, 0, doc.width, doc.height);
+    ctx.drawImage(canvas, 0, 0);
+    const img = ctx.getImageData(0, 0, doc.width, doc.height);
+    const buf: PixelBuffer = { width: doc.width, height: doc.height, data: img.data };
+    cachedCompositeReadbackRef.current = { gen: compositeGenRef.current, buf };
+    return buf;
+  };
+
+  const updateDragOverlayDom = () => {
+    const group = dragOverlayGroupRef.current;
+    const rect = dragPreviewRectRef.current;
+    if (!group) return;
+    if (!rect) {
+      group.setAttribute('display', 'none');
+      return;
+    }
+    group.setAttribute('display', 'inline');
+    const curZoom = Math.max(0.05, docRef.current.zoom || 1);
+    const lineSnap = linePreviewRef.current;
+    const isLine = activeTool === 'shape-line' && lineSnap;
+    const isEllipse = activeTool === 'marquee-ellipse' || activeTool === 'shape-ellipse';
+    const isCustom = activeTool === 'shape-custom';
+
+    if (dragLineGroupRef.current) dragLineGroupRef.current.setAttribute('display', isLine ? 'inline' : 'none');
+    if (dragEllipseGroupRef.current) dragEllipseGroupRef.current.setAttribute('display', !isLine && isEllipse ? 'inline' : 'none');
+    if (dragCustomGroupRef.current) dragCustomGroupRef.current.setAttribute('display', !isLine && !isEllipse && isCustom ? 'inline' : 'none');
+    if (dragBoxGroupRef.current) dragBoxGroupRef.current.setAttribute('display', !isLine && !isEllipse && !isCustom ? 'inline' : 'none');
+
+    if (isLine && lineSnap && dragLineBackRef.current && dragLineFrontRef.current) {
+      for (const el of [dragLineBackRef.current, dragLineFrontRef.current]) {
+        el.setAttribute('x1', String(lineSnap.x0));
+        el.setAttribute('y1', String(lineSnap.y0));
+        el.setAttribute('x2', String(lineSnap.x1));
+        el.setAttribute('y2', String(lineSnap.y1));
+      }
+      dragLineBackRef.current.setAttribute('stroke-width', String(Math.max(3, toolOptions.shapeStrokeWidth + 1.5)));
+      dragLineFrontRef.current.setAttribute('stroke', toolOptions.shapeStrokeColor);
+      dragLineFrontRef.current.setAttribute('stroke-width', String(Math.max(2, toolOptions.shapeStrokeWidth)));
+    } else if (isEllipse && dragEllipseBackRef.current && dragEllipseDashRef.current) {
+      const cx = String(rect.x + rect.w / 2);
+      const cy = String(rect.y + rect.h / 2);
+      const rx = String(Math.max(1, rect.w / 2));
+      const ry = String(Math.max(1, rect.h / 2));
+      for (const el of [dragEllipseBackRef.current, dragEllipseDashRef.current]) {
+        el.setAttribute('cx', cx);
+        el.setAttribute('cy', cy);
+        el.setAttribute('rx', rx);
+        el.setAttribute('ry', ry);
+      }
+      dragEllipseBackRef.current.setAttribute('stroke-width', String(2.5 / curZoom));
+      dragEllipseDashRef.current.setAttribute('stroke-width', String(1.25 / curZoom));
+      dragEllipseDashRef.current.setAttribute('stroke-dasharray', `${5 / curZoom} ${4 / curZoom}`);
+    } else if (isCustom && dragCustomGroupRef.current && dragCustomBackRef.current && dragCustomDashRef.current) {
+      const preset = getCustomShapeById(toolOptions.customShapeId);
+      dragCustomGroupRef.current.setAttribute('x', String(rect.x));
+      dragCustomGroupRef.current.setAttribute('y', String(rect.y));
+      dragCustomGroupRef.current.setAttribute('width', String(Math.max(1, rect.w)));
+      dragCustomGroupRef.current.setAttribute('height', String(Math.max(1, rect.h)));
+      dragCustomBackRef.current.setAttribute('d', preset.svgPath);
+      dragCustomBackRef.current.setAttribute('fill', toolOptions.shapeFillColor);
+      dragCustomBackRef.current.setAttribute('fill-rule', preset.fillRule ?? 'evenodd');
+      dragCustomBackRef.current.setAttribute('stroke-width', String(2.5 / curZoom));
+      dragCustomDashRef.current.setAttribute('d', preset.svgPath);
+      dragCustomDashRef.current.setAttribute('stroke-width', String(1.25 / curZoom));
+      dragCustomDashRef.current.setAttribute('stroke-dasharray', `${5 / curZoom} ${4 / curZoom}`);
+    } else if (dragRectBackRef.current && dragRectDashRef.current) {
+      for (const el of [dragRectBackRef.current, dragRectDashRef.current]) {
+        el.setAttribute('x', String(rect.x));
+        el.setAttribute('y', String(rect.y));
+        el.setAttribute('width', String(rect.w));
+        el.setAttribute('height', String(rect.h));
+      }
+      dragRectBackRef.current.setAttribute('stroke-width', String(2.5 / curZoom));
+      dragRectDashRef.current.setAttribute('stroke-width', String(1.25 / curZoom));
+      dragRectDashRef.current.setAttribute('stroke-dasharray', `${5 / curZoom} ${4 / curZoom}`);
+    }
+
+    if (dragDimGroupRef.current && dragDimTextRef.current) {
+      if (rect.w > 2) {
+        dragDimGroupRef.current.setAttribute('display', 'inline');
+        dragDimGroupRef.current.setAttribute(
+          'transform',
+          `translate(${rect.x + rect.w + 8 / curZoom}, ${rect.y + rect.h + 8 / curZoom}) scale(${1 / curZoom})`
+        );
+        dragDimTextRef.current.textContent = `${Math.round(rect.w)} × ${Math.round(rect.h)} px`;
+      } else {
+        dragDimGroupRef.current.setAttribute('display', 'none');
+      }
+    }
+  };
+
+  const updateGradientOverlayDom = () => {
+    const group = gradientOverlayGroupRef.current;
+    const gl = gradientLineRef.current;
+    if (!group) return;
+    if (!gl) {
+      group.setAttribute('display', 'none');
+      return;
+    }
+    group.setAttribute('display', 'inline');
+    const curZoom = Math.max(0.05, docRef.current.zoom || 1);
+    if (gradLineBackRef.current && gradLineFrontRef.current) {
+      for (const el of [gradLineBackRef.current, gradLineFrontRef.current]) {
+        el.setAttribute('x1', String(gl.x0));
+        el.setAttribute('y1', String(gl.y0));
+        el.setAttribute('x2', String(gl.x1));
+        el.setAttribute('y2', String(gl.y1));
+      }
+      gradLineBackRef.current.setAttribute('stroke-width', String(3.5 / curZoom));
+      gradLineFrontRef.current.setAttribute('stroke-width', String(1.6 / curZoom));
+    }
+    if (gradStartDotRef.current) {
+      gradStartDotRef.current.setAttribute('cx', String(gl.x0));
+      gradStartDotRef.current.setAttribute('cy', String(gl.y0));
+      gradStartDotRef.current.setAttribute('r', String(4.2 / curZoom));
+      gradStartDotRef.current.setAttribute('stroke-width', String(1.2 / curZoom));
+    }
+    if (gradEndDotRef.current) {
+      gradEndDotRef.current.setAttribute('cx', String(gl.x1));
+      gradEndDotRef.current.setAttribute('cy', String(gl.y1));
+      gradEndDotRef.current.setAttribute('r', String(4.2 / curZoom));
+      gradEndDotRef.current.setAttribute('stroke-width', String(1.2 / curZoom));
+    }
   };
 
   const resolveEditableBuffer = (kind: 'paint' | 'edit') => {
@@ -1876,7 +2220,8 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
         groupIds,
         groupInits,
       };
-      beginTransformDragCache(targetLayer, bounds);
+      beginTransformDragCache(targetLayer, bounds, groupIds);
+      isDraggingRef.current = true;
       setIsDragging(true);
       return;
     }
@@ -1937,12 +2282,15 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
         if (shapeHit) {
           setSelectedAnchor(null);
           onUpdateDocument((d) => ({ ...d, activeLayerId: shapeHit.id }));
+          const shapeBounds = getLayerBounds(shapeHit, doc.width, doc.height);
           dragModeRef.current = {
             kind: 'shape-move',
             layerId: shapeHit.id,
             initX: shapeHit.transform.x,
             initY: shapeHit.transform.y,
           };
+          beginTransformDragCache(shapeHit, shapeBounds);
+          isDraggingRef.current = true;
           setIsDragging(true);
           return;
         }
@@ -2303,6 +2651,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       return;
     }
 
+    isDraggingRef.current = true;
     setIsDragging(true);
 
     if (activeTool === 'lasso' || activeTool === 'freeform-pen') {
@@ -2325,16 +2674,16 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
 
     if (['marquee-rect', 'marquee-ellipse', 'object-select', 'crop', 'perspective-crop', 'slice'].includes(activeTool) || activeTool.startsWith('shape-')) {
       dragModeRef.current = { kind: 'draw-rect' };
-      setDragPreviewRect({ x: pt.x, y: pt.y, w: 0, h: 0 });
-      if (activeTool === 'shape-line') {
-        setLinePreview({ x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y });
-      }
+      dragPreviewRectRef.current = { x: pt.x, y: pt.y, w: 0, h: 0 };
+      linePreviewRef.current = activeTool === 'shape-line' ? { x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y } : null;
+      updateDragOverlayDom();
       return;
     }
 
     if (activeTool === 'gradient') {
       dragModeRef.current = { kind: 'gradient' };
-      setGradientLine({ x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y });
+      gradientLineRef.current = { x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y };
+      updateGradientOverlayDom();
       return;
     }
 
@@ -2632,12 +2981,13 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
 
     const needPolyHover = (activeTool === 'lasso-poly' || activeTool === 'lasso-magnetic') && polyPoints.length > 0;
     const now = performance.now();
-    const shouldSampleInfo = !isDragging && (infoPanelOpen || activeTool === 'eyedropper') && now - lastSampleTsRef.current > 160;
+    const draggingNow = isDraggingRef.current || isDragging;
+    const shouldSampleInfo = !draggingNow && (infoPanelOpen || activeTool === 'eyedropper') && now - lastSampleTsRef.current > 160;
     if (shouldSampleInfo) {
       lastSampleTsRef.current = now;
       const sampled = sampleCanvasPixel(pt.x, pt.y);
       onCursorMove(Math.round(pt.x), Math.round(pt.y), sampled);
-    } else if (!isDragging && infoPanelOpen) {
+    } else if (!draggingNow && infoPanelOpen) {
       onCursorMove(Math.round(pt.x), Math.round(pt.y), undefined);
     }
 
@@ -2654,7 +3004,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     // Ruler-to-Canvas drag guide is handled globally via window pointer listeners
     if (rulerDragGuideRef.current) return;
 
-    if (!isDragging || !startPtRef.current || !dragModeRef.current) return;
+    if (!draggingNow || !startPtRef.current || !dragModeRef.current) return;
     const mode = dragModeRef.current;
 
     if (mode.kind === 'pan') {
@@ -2888,18 +3238,31 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     }
 
     if (mode.kind === 'shape-move') {
-      const dx = pt.x - startPtRef.current.x;
-      const dy = pt.y - startPtRef.current.y;
-      scheduleDragFlush(() => {
-        onUpdateDocument((d) => ({
-          ...d,
-          layers: d.layers.map((l) =>
-            l.id === mode.layerId
-              ? { ...l, transform: { ...l.transform, x: Math.round(mode.initX + dx), y: Math.round(mode.initY + dy) } }
-              : l
-          ),
-        }));
-      });
+      const dx = Math.round(pt.x - startPtRef.current.x);
+      const dy = Math.round(pt.y - startPtRef.current.y);
+      const cache = transformDragCacheRef.current;
+      if (cache?.canvases) {
+        const nextT: Layer['transform'] = {
+          ...cache.initT,
+          x: Math.round(mode.initX + dx),
+          y: Math.round(mode.initY + dy),
+        };
+        const nextB = { ...cache.initBounds, x: cache.initBounds.x + dx, y: cache.initBounds.y + dy };
+        scheduleDragFlush(() => {
+          paintTransformDragPreview(nextT, 'move', nextB);
+        });
+      } else {
+        scheduleDragFlush(() => {
+          onUpdateDocument((d) => ({
+            ...d,
+            layers: d.layers.map((l) =>
+              l.id === mode.layerId
+                ? { ...l, transform: { ...l.transform, x: Math.round(mode.initX + dx), y: Math.round(mode.initY + dy) } }
+                : l
+            ),
+          }));
+        });
+      }
       return;
     }
 
@@ -3110,7 +3473,11 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
         nextT = solveLayerPositionForVisualCenter(dragLayer, candidateT, ncx, ncy, doc.width, doc.height);
       }
 
-      if (mode.handle === 'move' && mode.groupIds && mode.groupInits && mode.groupIds.length > 1) {
+      if (cache?.canvases) {
+        scheduleDragFlush(() => {
+          paintTransformDragPreview(nextT, mode.handle, nextB);
+        });
+      } else if (mode.handle === 'move' && mode.groupIds && mode.groupInits && mode.groupIds.length > 1) {
         const deltaX = nextT.x - initT.x;
         const deltaY = nextT.y - initT.y;
         if (cache) cache.lastResult = nextT;
@@ -3125,10 +3492,6 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
                 : l
             ),
           }));
-        });
-      } else if (cache?.canvases) {
-        scheduleDragFlush(() => {
-          paintTransformDragPreview(nextT, mode.handle, nextB);
         });
       } else {
         const targetLayerId = cache?.layerId ?? activeLayer?.id;
@@ -3168,12 +3531,11 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       const px = pt.x;
       const py = pt.y;
       const isLineTool = activeTool === 'shape-line';
-      scheduleDragFlush(() => {
-        setDragPreviewRect(finalRect);
-        if (isLineTool) {
-          setLinePreview({ x0: sx, y0: sy, x1: px, y1: py });
-        }
-      });
+      dragPreviewRectRef.current = finalRect;
+      if (isLineTool) {
+        linePreviewRef.current = { x0: sx, y0: sy, x1: px, y1: py };
+      }
+      scheduleDragFlush(updateDragOverlayDom);
       return;
     }
 
@@ -3181,11 +3543,11 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       const snapped = e.shiftKey && startPtRef.current
         ? snapAnglePoint(startPtRef.current.x, startPtRef.current.y, pt.x, pt.y)
         : pt;
-      const px = snapped.x;
-      const py = snapped.y;
-      scheduleDragFlush(() => {
-        setGradientLine((prev) => (prev ? { ...prev, x1: px, y1: py } : null));
-      });
+      if (gradientLineRef.current) {
+        gradientLineRef.current.x1 = snapped.x;
+        gradientLineRef.current.y1 = snapped.y;
+      }
+      scheduleDragFlush(updateGradientOverlayDom);
       return;
     }
 
@@ -3218,6 +3580,9 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
         : queued.length > 8
           ? [queued[Math.floor(queued.length / 3)], queued[Math.floor((queued.length * 2) / 3)], queued[queued.length - 1]]
           : queued;
+
+    const fgRgbOnce = hexToRgb(foregroundColor);
+    const bgRgbOnce = hexToRgb(backgroundColor);
 
     for (const sample of condensed) {
       const rawSamplePt = { x: sample.x, y: sample.y };
@@ -3269,7 +3634,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
         expandStrokeDirtyRect(lx1, ly1, brush.size / 2, workBuf);
       } else if (activeTool === 'bg-eraser' && bgEraserRgbRef.current) {
         const activeTarget =
-          toolOptions.bgEraserSampling === 'background' ? hexToRgb(backgroundColor) : bgEraserRgbRef.current;
+          toolOptions.bgEraserSampling === 'background' ? bgRgbOnce : bgEraserRgbRef.current;
         const nextSampledRgb = strokeBackgroundEraserLine(
           workBuf,
           lx0,
@@ -3289,7 +3654,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
           {
             limits: toolOptions.bgEraserLimits,
             protectForeground: toolOptions.protectForeground,
-            foregroundRgb: hexToRgb(foregroundColor),
+            foregroundRgb: fgRgbOnce,
             strokeBase: workingSourceRef.current,
           }
         );
@@ -3333,7 +3698,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
             range: toolOptions.toneRange,
             spongeMode: toolOptions.spongeMode,
             fingerPainting: toolOptions.smudgeFingerPainting,
-            fingerRgb: hexToRgb(foregroundColor),
+            fingerRgb: fgRgbOnce,
             smudgeCarry: smudgeCarryRef.current,
           }
         );
@@ -3391,7 +3756,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     }
     if (rulerDragGuideRef.current) return;
 
-    if (!isDragging || !dragModeRef.current) return;
+    if ((!isDraggingRef.current && !isDragging) || !dragModeRef.current) return;
     flushPendingDragUpdate();
     if (brushQueueRafRef.current !== null) {
       cancelAnimationFrame(brushQueueRafRef.current);
@@ -3403,6 +3768,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     const mode = dragModeRef.current;
     dragModeRef.current = null;
     smoothedPtRef.current = null;
+    isDraggingRef.current = false;
     setIsDragging(false);
 
     if (mode.kind === 'straighten') {
@@ -3455,7 +3821,23 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     }
 
     if (mode.kind === 'shape-move') {
-      onUpdateDocument((d) => ({ ...d }), 'Move Shape');
+      const cache = transformDragCacheRef.current;
+      transformDragCacheRef.current = null;
+      if (cache?.lastResult) {
+        const res = cache.lastResult;
+        const targetLayerId = mode.layerId;
+        if (res.x !== mode.initX || res.y !== mode.initY) {
+          onUpdateDocument(
+            (d) => ({
+              ...d,
+              layers: d.layers.map((l) => (l.id === targetLayerId ? { ...l, transform: res } : l)),
+            }),
+            'Move Shape'
+          );
+        }
+      } else {
+        onUpdateDocument((d) => ({ ...d }), 'Move Shape');
+      }
       return;
     }
 
@@ -3562,11 +3944,12 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       return;
     }
 
-    if (dragPreviewRect) {
-      const { x, y, w, h } = dragPreviewRect;
-      const lineSnap = linePreview;
-      setDragPreviewRect(null);
-      setLinePreview(null);
+    if (dragPreviewRectRef.current) {
+      const { x, y, w, h } = dragPreviewRectRef.current;
+      const lineSnap = linePreviewRef.current;
+      dragPreviewRectRef.current = null;
+      linePreviewRef.current = null;
+      updateDragOverlayDom();
       if (w < 2 && h < 2 && !(activeTool === 'shape-line' && lineSnap && Math.hypot(lineSnap.x1 - lineSnap.x0, lineSnap.y1 - lineSnap.y0) >= 3)) {
         if (['marquee-rect', 'marquee-ellipse', 'object-select'].includes(activeTool) && toolOptions.selectionMode === 'replace' && doc.selection) {
           onUpdateDocument((d) => ({ ...d, selection: null }), 'Deselect');
@@ -3702,18 +4085,20 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       return;
     }
 
-    if (gradientLine) {
-      const dragLen = Math.hypot(gradientLine.x1 - gradientLine.x0, gradientLine.y1 - gradientLine.y0);
+    if (gradientLineRef.current) {
+      const gradSnap = gradientLineRef.current;
+      gradientLineRef.current = null;
+      updateGradientOverlayDom();
+      const dragLen = Math.hypot(gradSnap.x1 - gradSnap.x0, gradSnap.y1 - gradSnap.y0);
       if (dragLen < 3) {
-        setGradientLine(null);
         return;
       }
       const resolved = resolveEditableBuffer('paint');
       if (resolved) {
         const buf = clonePixelBuffer(resolved.buffer);
         const p0 = mapCanvasToWorkingLocal(
-          gradientLine.x0,
-          gradientLine.y0,
+          gradSnap.x0,
+          gradSnap.y0,
           buf.width,
           buf.height,
           resolved.offsetX,
@@ -3722,8 +4107,8 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
           resolved.transform
         );
         const p1 = mapCanvasToWorkingLocal(
-          gradientLine.x1,
-          gradientLine.y1,
+          gradSnap.x1,
+          gradSnap.y1,
           buf.width,
           buf.height,
           resolved.offsetX,
@@ -3751,10 +4136,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
             lockedPixels: resolved.lockedPixels,
           }
         );
-        setGradientLine(null);
         onCommitPixelEdit(resolved.layerId, buf, resolved.isMask, 'Gradient Fill');
-      } else {
-        setGradientLine(null);
       }
       return;
     }
@@ -4163,9 +4545,9 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
           {/* Selection Marching Ants (crisp screen-space SVG for Ctrl+A / rectangular marquee + raster edge for freeform) */}
           <canvas
             ref={selectionCanvasRef}
-            width={doc.width}
-            height={doc.height}
-            className="absolute inset-0 w-full h-full pointer-events-none"
+            width={0}
+            height={0}
+            className={`absolute inset-0 w-full h-full pointer-events-none ${!doc.selection || rectSelectionBounds ? 'hidden' : ''}`}
             style={{ zIndex: 30 }}
           />
           {rectSelectionBounds && (
@@ -4277,115 +4659,28 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
             viewBox={`0 0 ${doc.width} ${doc.height}`}
             className="absolute inset-0 w-full h-full pointer-events-none overflow-visible"
           >
-            {dragPreviewRect && (
-              <g>
-                {activeTool === 'shape-line' && linePreview ? (
-                  <>
-                    <line
-                      x1={linePreview.x0}
-                      y1={linePreview.y0}
-                      x2={linePreview.x1}
-                      y2={linePreview.y1}
-                      stroke="#0f172a"
-                      strokeWidth={Math.max(3, toolOptions.shapeStrokeWidth + 1.5)}
-                      strokeLinecap="round"
-                    />
-                    <line
-                      x1={linePreview.x0}
-                      y1={linePreview.y0}
-                      x2={linePreview.x1}
-                      y2={linePreview.y1}
-                      stroke={toolOptions.shapeStrokeColor}
-                      strokeWidth={Math.max(2, toolOptions.shapeStrokeWidth)}
-                      strokeLinecap="round"
-                    />
-                  </>
-                ) : activeTool === 'marquee-ellipse' || activeTool === 'shape-ellipse' ? (
-                  <>
-                    <ellipse
-                      cx={dragPreviewRect.x + dragPreviewRect.w / 2}
-                      cy={dragPreviewRect.y + dragPreviewRect.h / 2}
-                      rx={Math.max(1, dragPreviewRect.w / 2)}
-                      ry={Math.max(1, dragPreviewRect.h / 2)}
-                      fill="rgba(59,130,246,0.12)"
-                      stroke="#0f172a"
-                      strokeWidth={2.5 / doc.zoom}
-                    />
-                    <ellipse
-                      cx={dragPreviewRect.x + dragPreviewRect.w / 2}
-                      cy={dragPreviewRect.y + dragPreviewRect.h / 2}
-                      rx={Math.max(1, dragPreviewRect.w / 2)}
-                      ry={Math.max(1, dragPreviewRect.h / 2)}
-                      fill="none"
-                      stroke="#ffffff"
-                      strokeWidth={1.25 / doc.zoom}
-                      strokeDasharray={`${5 / doc.zoom} ${4 / doc.zoom}`}
-                    />
-                  </>
-                ) : activeTool === 'shape-custom' ? (() => {
-                  const previewPreset = getCustomShapeById(toolOptions.customShapeId);
-                  return (
-                    <svg
-                      x={dragPreviewRect.x}
-                      y={dragPreviewRect.y}
-                      width={Math.max(1, dragPreviewRect.w)}
-                      height={Math.max(1, dragPreviewRect.h)}
-                      viewBox="0 0 100 100"
-                      preserveAspectRatio="none"
-                      overflow="visible"
-                    >
-                      <path
-                        d={previewPreset.svgPath}
-                        fill={toolOptions.shapeFillColor}
-                        fillOpacity={0.35}
-                        fillRule={previewPreset.fillRule ?? 'evenodd'}
-                        stroke="#0f172a"
-                        strokeWidth={2.5 / doc.zoom}
-                        vectorEffect="non-scaling-stroke"
-                      />
-                      <path
-                        d={previewPreset.svgPath}
-                        fill="none"
-                        stroke="#ffffff"
-                        strokeWidth={1.25 / doc.zoom}
-                        strokeDasharray={`${5 / doc.zoom} ${4 / doc.zoom}`}
-                        vectorEffect="non-scaling-stroke"
-                      />
-                    </svg>
-                  );
-                })() : (
-                  <>
-                    <rect
-                      x={dragPreviewRect.x}
-                      y={dragPreviewRect.y}
-                      width={dragPreviewRect.w}
-                      height={dragPreviewRect.h}
-                      fill="rgba(59,130,246,0.12)"
-                      stroke="#0f172a"
-                      strokeWidth={2.5 / doc.zoom}
-                    />
-                    <rect
-                      x={dragPreviewRect.x}
-                      y={dragPreviewRect.y}
-                      width={dragPreviewRect.w}
-                      height={dragPreviewRect.h}
-                      fill="none"
-                      stroke="#ffffff"
-                      strokeWidth={1.25 / doc.zoom}
-                      strokeDasharray={`${5 / doc.zoom} ${4 / doc.zoom}`}
-                    />
-                  </>
-                )}
-                {dragPreviewRect.w > 2 && (
-                  <g transform={`translate(${dragPreviewRect.x + dragPreviewRect.w + 8 / doc.zoom}, ${dragPreviewRect.y + dragPreviewRect.h + 8 / doc.zoom}) scale(${1 / doc.zoom})`}>
-                    <rect x={0} y={0} width={118} height={22} rx={3} fill="rgba(17,19,24,0.9)" stroke="#3b82f6" strokeWidth={1} />
-                    <text x={8} y={15} fill="#f8fafc" fontSize={11} fontFamily="monospace">
-                      {Math.round(dragPreviewRect.w)} × {Math.round(dragPreviewRect.h)} px
-                    </text>
-                  </g>
-                )}
+            <g ref={dragOverlayGroupRef} display="none">
+              <g ref={dragLineGroupRef} display="none">
+                <line ref={dragLineBackRef} x1={0} y1={0} x2={0} y2={0} stroke="#0f172a" strokeWidth={3} strokeLinecap="round" />
+                <line ref={dragLineFrontRef} x1={0} y1={0} x2={0} y2={0} stroke={toolOptions.shapeStrokeColor} strokeWidth={2} strokeLinecap="round" />
               </g>
-            )}
+              <g ref={dragEllipseGroupRef} display="none">
+                <ellipse ref={dragEllipseBackRef} cx={0} cy={0} rx={1} ry={1} fill="rgba(59,130,246,0.12)" stroke="#0f172a" strokeWidth={2} />
+                <ellipse ref={dragEllipseDashRef} cx={0} cy={0} rx={1} ry={1} fill="none" stroke="#ffffff" strokeWidth={1} />
+              </g>
+              <svg ref={dragCustomGroupRef} x={0} y={0} width={1} height={1} viewBox="0 0 100 100" preserveAspectRatio="none" overflow="visible" display="none">
+                <path ref={dragCustomBackRef} d="" fill={toolOptions.shapeFillColor} fillOpacity={0.35} stroke="#0f172a" strokeWidth={2} vectorEffect="non-scaling-stroke" />
+                <path ref={dragCustomDashRef} d="" fill="none" stroke="#ffffff" strokeWidth={1} vectorEffect="non-scaling-stroke" />
+              </svg>
+              <g ref={dragBoxGroupRef} display="none">
+                <rect ref={dragRectBackRef} x={0} y={0} width={0} height={0} fill="rgba(59,130,246,0.12)" stroke="#0f172a" strokeWidth={2} />
+                <rect ref={dragRectDashRef} x={0} y={0} width={0} height={0} fill="none" stroke="#ffffff" strokeWidth={1} />
+              </g>
+              <g ref={dragDimGroupRef} display="none">
+                <rect x={0} y={0} width={118} height={22} rx={3} fill="rgba(17,19,24,0.9)" stroke="#3b82f6" strokeWidth={1} />
+                <text ref={dragDimTextRef} x={8} y={15} fill="#f8fafc" fontSize={11} fontFamily="monospace" />
+              </g>
+            </g>
 
             {/* Interactive Rule-of-Thirds & Perspective Crop Overlay */}
             {cropPending && (() => {
@@ -4563,42 +4858,28 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
                 )}
               </g>
             )}
-            {gradientLine && (
-              <g>
-                <line
-                  x1={gradientLine.x0}
-                  y1={gradientLine.y0}
-                  x2={gradientLine.x1}
-                  y2={gradientLine.y1}
-                  stroke="#0f172a"
-                  strokeWidth={3.5 / doc.zoom}
-                />
-                <line
-                  x1={gradientLine.x0}
-                  y1={gradientLine.y0}
-                  x2={gradientLine.x1}
-                  y2={gradientLine.y1}
-                  stroke="#f8fafc"
-                  strokeWidth={1.6 / doc.zoom}
-                />
-                <circle
-                  cx={gradientLine.x0}
-                  cy={gradientLine.y0}
-                  r={4.2 / doc.zoom}
-                  fill={foregroundColor}
-                  stroke="#ffffff"
-                  strokeWidth={1.2 / doc.zoom}
-                />
-                <circle
-                  cx={gradientLine.x1}
-                  cy={gradientLine.y1}
-                  r={4.2 / doc.zoom}
-                  fill={toolOptions.gradientPreset === 'fg-transparent' ? 'transparent' : backgroundColor}
-                  stroke="#ffffff"
-                  strokeWidth={1.2 / doc.zoom}
-                />
-              </g>
-            )}
+            <g ref={gradientOverlayGroupRef} display="none">
+              <line ref={gradLineBackRef} x1={0} y1={0} x2={0} y2={0} stroke="#0f172a" strokeWidth={3.5} />
+              <line ref={gradLineFrontRef} x1={0} y1={0} x2={0} y2={0} stroke="#f8fafc" strokeWidth={1.6} />
+              <circle
+                ref={gradStartDotRef}
+                cx={0}
+                cy={0}
+                r={4.2}
+                fill={foregroundColor}
+                stroke="#ffffff"
+                strokeWidth={1.2}
+              />
+              <circle
+                ref={gradEndDotRef}
+                cx={0}
+                cy={0}
+                r={4.2}
+                fill={toolOptions.gradientPreset === 'fg-transparent' ? 'transparent' : backgroundColor}
+                stroke="#ffffff"
+                strokeWidth={1.2}
+              />
+            </g>
             {(activeTool === 'path-select' || activeTool === 'direct-select') &&
               doc.paths
                 .filter((p) => p.id !== doc.activePathId && p.points.length > 0)

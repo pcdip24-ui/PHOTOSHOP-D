@@ -135,6 +135,15 @@ import {
 import { checkRemoteLicenseKeyStatus, subscribeToRemoteLicenseKey } from './utils/licenseCloudSync';
 import { WarpTextModal } from './components/WarpTextModal';
 import { VerificationMatrixModal } from './components/VerificationMatrixModal';
+import { PerformanceMonitorModal } from './components/PerformanceMonitorModal';
+import { CloudStorageModal } from './components/CloudStorageModal';
+import { CloudConnectionState, CloudProjectSummary, cloudSyncClient } from './engine/cloudSyncClient';
+import {
+  getProfileBudget,
+  perfMetrics,
+  resolveEffectiveProfile,
+} from './engine/performanceEngine';
+import { recordHistoryEntry } from './engine/historyManager';
 import { applyCropToDocumentState } from './engine/cropAndVector';
 import { DragGripIndicator, DraggableModalShell } from './components/FloatingWindow';
 import { DIMENSION_UNITS, DimensionUnit, clampCanvasPixels, convertUnitValue, fromPixels, toPixels } from './engine/units';
@@ -170,6 +179,8 @@ type ActiveModal =
   | { type: 'doc-properties' }
   | { type: 'shortcuts' }
   | { type: 'verification-matrix' }
+  | { type: 'performance-monitor' }
+  | { type: 'cloud-storage' }
   | { type: 'psd-report'; warnings: string[] };
 
 export default function App() {
@@ -186,6 +197,11 @@ export default function App() {
   const [swatches, setSwatches] = useState<string[]>(() => loadCustomSwatches());
   const [actions, setActions] = useState<RecordedAction[]>(() => loadSavedActions());
   const [recordingAction, setRecordingAction] = useState(false);
+  const [cloudConn, setCloudConn] = useState<{ state: CloudConnectionState; rttMs: number; pendingCount: number }>({
+    state: 'offline',
+    rttMs: 0,
+    pendingCount: 0,
+  });
   const recordedStepsRef = useRef<RecordedAction['steps']>([]);
   const [copiedLayerStyle, setCopiedLayerStyle] = useState<LayerStyles | null>(null);
   const layerStyleSnapshotRef = useRef<{
@@ -646,6 +662,32 @@ export default function App() {
     };
   }, [preferences.fileHandling.autosaveIntervalSec]);
 
+  // Sync preferences with performance telemetry & release cached buffers when tab hides under high memory pressure
+  useEffect(() => {
+    perfMetrics.setPreferences(preferences);
+  }, [preferences]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        const snap = perfMetrics.getSnapshot(docsRef.current.find((d) => d.id === activeDocId) ?? null);
+        if (snap.memoryPressurePct >= 60) {
+          perfMetrics.releaseUnusedMemory();
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [activeDocId]);
+
+  useEffect(() => {
+    cloudSyncClient.start(activeDocId);
+    const unsub = cloudSyncClient.subscribeState((info) => {
+      setCloudConn({ state: info.state, rttMs: info.rttMs, pendingCount: info.pendingCount });
+    });
+    return unsub;
+  }, [activeDocId]);
+
   const updateDocument = useCallback(
     (updater: (doc: DocumentState) => DocumentState, historyLabel?: string) => {
       setDocuments((prev) =>
@@ -655,29 +697,43 @@ export default function App() {
           if (!historyLabel) {
             return { ...updated, updatedAt: Date.now() };
           }
-          const maxStates = preferences.performance.historyStates;
-          const trimmed = updated.history.slice(0, updated.historyIndex + 1);
-          const entry: HistoryEntry = {
-            id: `hist_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          const profile = resolveEffectiveProfile(preferences);
+          const budget = getProfileBudget(profile, preferences);
+          const { history: nextHistory, historyIndex: nextIdx } = recordHistoryEntry({
+            liveLayers: updated.layers,
+            history: updated.history,
+            historyIndex: updated.historyIndex,
             label: historyLabel,
-            timestamp: Date.now(),
-            layers: cloneLayersForHistory(updated.layers),
             activeLayerId: updated.activeLayerId,
             canvasWidth: updated.width,
             canvasHeight: updated.height,
-          };
-          const nextHistory = [...trimmed, entry].slice(-maxStates);
-          return {
+            maxStates: Math.min(preferences.performance.historyStates, budget.maxHistoryStates),
+            ramBudgetBytes: budget.historyRamBudgetMb * 1024 * 1024,
+          });
+          const nextDoc = {
             ...updated,
             history: nextHistory,
-            historyIndex: nextHistory.length - 1,
+            historyIndex: nextIdx,
             dirty: true,
             updatedAt: Date.now(),
           };
+          // Non-blocking final-state delta op emitted ONLY on committed actions (never during drag!)
+          const activeLayer = nextDoc.layers.find((l) => l.id === nextDoc.activeLayerId);
+          cloudSyncClient.emitOp(
+            nextDoc.id,
+            historyLabel.toLowerCase().includes('transform') || historyLabel.toLowerCase().includes('move') || historyLabel.toLowerCase().includes('nudge')
+              ? 'op:transform'
+              : 'op:doc-meta',
+            activeLayer
+              ? { label: historyLabel, transform: activeLayer.transform, name: nextDoc.name, colorMode: nextDoc.colorMode }
+              : { label: historyLabel, name: nextDoc.name, colorMode: nextDoc.colorMode },
+            activeLayer?.id
+          );
+          return nextDoc;
         })
       );
     },
-    [activeDocId, preferences.performance.historyStates]
+    [activeDocId, preferences]
   );
 
   const handleUndo = useCallback(() => {
@@ -1488,11 +1544,18 @@ export default function App() {
               img.onerror = () => reject(new Error(`Cannot decode image format "${file.name}".`));
               img.src = url;
             });
+            const natW = img.naturalWidth || 800;
+            const natH = img.naturalHeight || 600;
+            const maxAllowedSide = getProfileBudget(resolveEffectiveProfile(preferences), preferences).maxDecodeDim;
+            const maxNat = Math.max(natW, natH);
+            const importScale = maxNat > maxAllowedSide ? maxAllowedSide / maxNat : 1;
             const c = document.createElement('canvas');
-            c.width = img.naturalWidth || 800;
-            c.height = img.naturalHeight || 600;
+            c.width = Math.max(1, Math.round(natW * importScale));
+            c.height = Math.max(1, Math.round(natH * importScale));
             const ctx = c.getContext('2d')!;
-            ctx.drawImage(img, 0, 0);
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(img, 0, 0, c.width, c.height);
             URL.revokeObjectURL(url);
             const imgData = ctx.getImageData(0, 0, c.width, c.height);
             pixelBuf = { width: c.width, height: c.height, data: imgData.data };
@@ -1567,7 +1630,7 @@ export default function App() {
         }
       }
     },
-    [activeDoc, bindDocFileHandle, computeFitZoom, notify, preferences.fileHandling.defaultExportQuality, updateDocument]
+    [activeDoc, bindDocFileHandle, computeFitZoom, notify, preferences, updateDocument]
   );
 
   const handleTriggerOpenFile = useCallback(async () => {
@@ -3641,6 +3704,7 @@ export default function App() {
         { label: 'Save', shortcut: 'Ctrl+S', action: () => handleSaveNative() },
         { label: 'Save As...', shortcut: 'Ctrl+Shift+S', action: () => setActiveModal({ type: 'save-as', asCopy: false }) },
         { label: 'Save a Copy...', shortcut: 'Ctrl+Alt+S', action: () => setActiveModal({ type: 'save-as', asCopy: true }) },
+        { label: 'Cloud Projects & Storage...', action: () => setActiveModal({ type: 'cloud-storage' }) },
         { label: 'Import Image as Layer...', action: () => importLayerInputRef.current?.click() },
         { divider: true, label: '' },
         { label: 'Quick Export as PNG', action: () => handleExportFormat('png', 1) },
@@ -4232,6 +4296,10 @@ export default function App() {
           })),
         },
         { divider: true, label: '' },
+        {
+          label: 'Performance Monitor...',
+          action: () => setActiveModal({ type: 'performance-monitor' }),
+        },
         {
           label: 'Photoshop Parity Matrix...',
           action: () => setActiveModal({ type: 'verification-matrix' }),
@@ -4870,6 +4938,19 @@ export default function App() {
           </button>
           <span ref={footerCoordsRef} className="whitespace-nowrap">X: 0  Y: 0</span>
           <span className="hidden sm:inline whitespace-nowrap">Layers: {activeDoc.layers.length}</span>
+          <button
+            type="button"
+            onClick={() => setActiveModal({ type: 'cloud-storage' })}
+            title="Open Cloud Projects & Storage"
+            className={`px-1.5 py-0.5 rounded border text-[10px] whitespace-nowrap cursor-pointer ${
+              cloudConn.state === 'connected'
+                ? 'bg-emerald-950/50 border-emerald-700/60 text-emerald-300'
+                : 'bg-amber-950/40 border-amber-700/50 text-amber-300'
+            }`}
+          >
+            Cloud: {cloudConn.state === 'connected' ? `Live${cloudConn.rttMs ? ` ${cloudConn.rttMs}ms` : ''}` : 'Offline'}
+            {cloudConn.pendingCount > 0 ? ` (${cloudConn.pendingCount})` : ''}
+          </button>
           <span className="hidden lg:inline whitespace-nowrap">{activeDoc.dirty ? 'Modified · Autosave active' : 'Saved'}</span>
         </div>
       </footer>
@@ -4941,7 +5022,77 @@ export default function App() {
             setToolOptions((o) => ({ ...o, tolerance: next.tools.selectionTolerance }));
             notify('Preferences saved');
           }}
+          onOpenPerformanceMonitor={() => setActiveModal({ type: 'performance-monitor' })}
+          onOpenCloudStorage={() => setActiveModal({ type: 'cloud-storage' })}
           onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal?.type === 'performance-monitor' && (
+        <PerformanceMonitorModal doc={activeDoc} onClose={() => setActiveModal(null)} />
+      )}
+
+      {activeModal?.type === 'cloud-storage' && (
+        <CloudStorageModal
+          doc={activeDoc}
+          onClose={() => setActiveModal(null)}
+          onOpenCloudProject={(proj: CloudProjectSummary & { layers: Array<Record<string, unknown>> }) => {
+            const restored = createDocumentFromDimensions(
+              proj.name,
+              proj.width,
+              proj.height,
+              proj.dpi,
+              'white',
+              undefined,
+              (proj.colorMode === 'CMYK' || proj.colorMode === 'Grayscale' ? proj.colorMode : 'RGB')
+            );
+            restored.id = proj.id;
+            if (Array.isArray(proj.layers) && proj.layers.length > 0) {
+              const cloudLayers: Layer[] = proj.layers.map((raw, idx) => {
+                const t = (raw.transform as Record<string, unknown>) || {};
+                const shape = raw.shape as Layer['shape'];
+                const text = raw.text as Layer['text'];
+                const fill = raw.fill as Layer['fill'];
+                return {
+                  id: String(raw.id || `layer_${idx}`),
+                  name: String(raw.name || `Layer ${idx + 1}`),
+                  type: (['pixel', 'shape', 'text', 'fill', 'group', 'smart', 'adjustment'].includes(String(raw.type))
+                    ? String(raw.type)
+                    : 'pixel') as Layer['type'],
+                  visible: raw.visible !== false,
+                  opacity: Number(raw.opacity ?? 100),
+                  fillOpacity: Number(raw.fillOpacity ?? 100),
+                  blendMode: String(raw.blendMode || 'normal') as BlendMode,
+                  transform: {
+                    x: Number(t.x ?? 0),
+                    y: Number(t.y ?? 0),
+                    scaleX: Number(t.scaleX ?? 1),
+                    scaleY: Number(t.scaleY ?? 1),
+                    rotation: Number(t.rotation ?? 0),
+                    skewX: Number(t.skewX ?? 0),
+                    skewY: Number(t.skewY ?? 0),
+                    flipH: Boolean(t.flipH),
+                    flipV: Boolean(t.flipV),
+                  },
+                  styles: (raw.styles as LayerStyles) ?? {},
+                  parentId: raw.parentId ? String(raw.parentId) : null,
+                  shape: shape ?? undefined,
+                  text: text ?? undefined,
+                  fill: fill ?? undefined,
+                  locked: Boolean(raw.locked),
+                  lockedPosition: Boolean(raw.lockedPosition),
+                  clippingMask: Boolean(raw.clippingMask),
+                };
+              });
+              // Keep base background if cloud project had only vector/shape layers
+              restored.layers = cloudLayers;
+              restored.activeLayerId = cloudLayers[cloudLayers.length - 1].id;
+            }
+            setDocuments((prev) => [...prev.filter((d) => d.id !== restored.id), restored]);
+            setActiveDocId(restored.id);
+            setShowHome(false);
+            notify(`Opened cloud project "${proj.name}" v${proj.version}`);
+          }}
         />
       )}
 

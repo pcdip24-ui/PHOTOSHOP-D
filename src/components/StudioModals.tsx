@@ -13,6 +13,8 @@ import {
 import { applyCameraRaw, CameraRawParams } from '../engine/adjustments';
 import { applyPortraitRetouch, PortraitRetouchParams } from '../engine/retouching';
 import { clonePixelBuffer } from '../engine/compositor';
+import { detectLowEndDevice } from '../engine/storage';
+import { runCameraRawInWorker, runFilterInWorker, runPortraitRetouchInWorker } from '../engine/workerClient';
 import { DragGripIndicator, useDraggableDialog } from './FloatingWindow';
 
 function renderBufferToCanvas(buf: PixelBuffer, canvas: HTMLCanvasElement) {
@@ -23,8 +25,8 @@ function renderBufferToCanvas(buf: PixelBuffer, canvas: HTMLCanvasElement) {
   ctx.putImageData(new ImageData(new Uint8ClampedArray(buf.data), buf.width, buf.height), 0, 0);
 }
 
-const PREVIEW_MAX_SIDE = 420;
-const FULL_REFINE_DELAY_MS = 160;
+const PREVIEW_MAX_SIDE = detectLowEndDevice() ? 320 : 420;
+const FULL_REFINE_DELAY_MS = 140;
 
 interface FilterModalProps {
   filterId: FilterId;
@@ -53,6 +55,7 @@ export const FilterModal: React.FC<FilterModalProps> = ({ filterId, source, onLi
   });
   const [previewOrig, setPreviewOrig] = useState(false);
   const [liveCanvas, setLiveCanvas] = useState(true);
+  const [applying, setApplying] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const onLivePreviewRef = useRef(onLivePreview);
   onLivePreviewRef.current = onLivePreview;
@@ -61,7 +64,17 @@ export const FilterModal: React.FC<FilterModalProps> = ({ filterId, source, onLi
   const isScrubbingRef = useRef(false);
   const rafRef = useRef<number | null>(null);
   const refineTimerRef = useRef<number | null>(null);
+  const refineSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const lastFullResultRef = useRef<{ key: string; buf: PixelBuffer } | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      refineSeqRef.current++;
+    };
+  }, []);
 
   // Build pure-JS downscaled proxy once per source (no DOM canvas readback stall)
   const proxyInfo = useMemo(() => {
@@ -88,19 +101,25 @@ export const FilterModal: React.FC<FilterModalProps> = ({ filterId, source, onLi
     if (!onLivePreviewRef.current || !proxyInfo.isDownscaled) return;
     const key = paramsKeyRef.current;
     const snapParams = paramsRef.current;
+    const seq = ++refineSeqRef.current;
     refineTimerRef.current = window.setTimeout(() => {
       refineTimerRef.current = null;
-      if (isScrubbingRef.current) return;
-      if (paramsKeyRef.current !== key) return;
-      const fullBuf = applyFilterToBuffer(source, snapParams);
-      lastFullResultRef.current = { key, buf: fullBuf };
-      onLivePreviewRef.current?.(fullBuf);
+      if (!mountedRef.current || isScrubbingRef.current || paramsKeyRef.current !== key || refineSeqRef.current !== seq) return;
+      void runFilterInWorker(
+        source,
+        snapParams,
+        () => !mountedRef.current || paramsKeyRef.current !== key || refineSeqRef.current !== seq
+      ).then((fullBuf) => {
+        if (!fullBuf || !mountedRef.current || paramsKeyRef.current !== key || refineSeqRef.current !== seq) return;
+        lastFullResultRef.current = { key, buf: fullBuf };
+        onLivePreviewRef.current?.(fullBuf);
+      });
     }, FULL_REFINE_DELAY_MS);
   }, [source, proxyInfo.isDownscaled]);
 
   const { windowRef, dragging, resetPosition, headerProps } = useDraggableDialog();
 
-  // Two-phase preview: instant rAF proxy preview during slider drags, idle full-res refinement
+  // Two-phase preview: instant rAF proxy preview during slider drags, idle worker full-res refinement
   useEffect(() => {
     const showOrig = previewOrig || !liveCanvas;
     if (rafRef.current !== null) {
@@ -113,6 +132,7 @@ export const FilterModal: React.FC<FilterModalProps> = ({ filterId, source, onLi
     }
 
     if (showOrig) {
+      refineSeqRef.current++;
       if (canvasRef.current) renderBufferToCanvas(proxyInfo.proxy, canvasRef.current);
       onLivePreviewRef.current?.(null);
       return;
@@ -191,10 +211,22 @@ export const FilterModal: React.FC<FilterModalProps> = ({ filterId, source, onLi
     },
   };
 
-  const handleApply = () => {
+  const handleApply = async () => {
+    if (applying) return;
     const cached = lastFullResultRef.current;
-    const finalBuf = cached && cached.key === paramsKey ? cached.buf : applyFilterToBuffer(source, params);
-    onApply(finalBuf, params);
+    if (cached && cached.key === paramsKey) {
+      onApply(cached.buf, params);
+      return;
+    }
+    setApplying(true);
+    try {
+      const finalBuf = await runFilterInWorker(source, params, () => !mountedRef.current);
+      if (finalBuf && mountedRef.current) {
+        onApply(finalBuf, params);
+      }
+    } finally {
+      if (mountedRef.current) setApplying(false);
+    }
   };
 
   const radiusMax =
@@ -434,8 +466,13 @@ export const FilterModal: React.FC<FilterModalProps> = ({ filterId, source, onLi
 
             <div className="flex justify-end gap-2 pt-3 border-t border-[#2b2e36]">
               <button type="button" onClick={onClose} className="px-3 py-1.5 rounded bg-[#272a33] hover:bg-[#323642]">Cancel</button>
-              <button type="button" onClick={handleApply} className="px-4 py-1.5 rounded bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-medium">
-                Apply
+              <button
+                type="button"
+                disabled={applying}
+                onClick={() => void handleApply()}
+                className="px-4 py-1.5 rounded bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-medium disabled:opacity-50"
+              >
+                {applying ? 'Applying...' : 'Apply'}
               </button>
             </div>
           </div>
@@ -616,14 +653,25 @@ export const CameraRawModal: React.FC<CameraRawModalProps> = ({ source, onLivePr
     highlights: 0, shadows: 0, clarity: 0, vibrance: 0, saturation: 0, dehaze: 0,
   });
   const [liveCanvas, setLiveCanvas] = useState(true);
+  const [applying, setApplying] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const onLivePreviewRef = useRef(onLivePreview);
   onLivePreviewRef.current = onLivePreview;
   const isScrubbingRef = useRef(false);
   const rafRef = useRef<number | null>(null);
   const refineTimerRef = useRef<number | null>(null);
+  const refineSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const lastFullRef = useRef<{ key: string; buf: PixelBuffer } | null>(null);
   const { windowRef, dragging, resetPosition, headerProps } = useDraggableDialog();
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      refineSeqRef.current++;
+    };
+  }, []);
 
   const proxyInfo = useMemo(() => {
     const proxy = downscalePixelBuffer(source, PREVIEW_MAX_SIDE);
@@ -648,12 +696,19 @@ export const CameraRawModal: React.FC<CameraRawModalProps> = ({ source, onLivePr
     if (!onLivePreviewRef.current || !proxyInfo.isDownscaled) return;
     const key = paramsKeyRef.current;
     const snap = paramsRef.current;
+    const seq = ++refineSeqRef.current;
     refineTimerRef.current = window.setTimeout(() => {
       refineTimerRef.current = null;
-      if (isScrubbingRef.current || paramsKeyRef.current !== key) return;
-      const fullBuf = applyCameraRaw(source, snap);
-      lastFullRef.current = { key, buf: fullBuf };
-      onLivePreviewRef.current?.(fullBuf);
+      if (!mountedRef.current || isScrubbingRef.current || paramsKeyRef.current !== key || refineSeqRef.current !== seq) return;
+      void runCameraRawInWorker(
+        source,
+        snap,
+        () => !mountedRef.current || paramsKeyRef.current !== key || refineSeqRef.current !== seq
+      ).then((fullBuf) => {
+        if (!fullBuf || !mountedRef.current || paramsKeyRef.current !== key || refineSeqRef.current !== seq) return;
+        lastFullRef.current = { key, buf: fullBuf };
+        onLivePreviewRef.current?.(fullBuf);
+      });
     }, FULL_REFINE_DELAY_MS);
   }, [source, proxyInfo.isDownscaled]);
 
@@ -778,13 +833,24 @@ export const CameraRawModal: React.FC<CameraRawModalProps> = ({ source, onLivePr
                 <button type="button" onClick={onClose} className="px-3 py-1.5 rounded bg-[#272a33]">Cancel</button>
                 <button
                   type="button"
+                  disabled={applying}
                   onClick={() => {
                     const cached = lastFullRef.current;
-                    onApply(cached && cached.key === paramsKey ? cached.buf : applyCameraRaw(source, p));
+                    if (cached && cached.key === paramsKey) {
+                      onApply(cached.buf);
+                      return;
+                    }
+                    if (applying) return;
+                    setApplying(true);
+                    void runCameraRawInWorker(source, p, () => !mountedRef.current).then((res) => {
+                      if (res && mountedRef.current) onApply(res);
+                    }).finally(() => {
+                      if (mountedRef.current) setApplying(false);
+                    });
                   }}
-                  className="px-4 py-1.5 rounded bg-[#2563eb] text-white font-medium"
+                  className="px-4 py-1.5 rounded bg-[#2563eb] text-white font-medium disabled:opacity-50"
                 >
-                  Apply
+                  {applying ? 'Applying...' : 'Apply'}
                 </button>
               </div>
             </div>
@@ -813,14 +879,25 @@ export const PortraitRetouchModal: React.FC<PortraitModalProps> = ({ source, onL
     skinToneWarmth: 0,
   });
   const [liveCanvas, setLiveCanvas] = useState(true);
+  const [applying, setApplying] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const onLivePreviewRef = useRef(onLivePreview);
   onLivePreviewRef.current = onLivePreview;
   const isScrubbingRef = useRef(false);
   const rafRef = useRef<number | null>(null);
   const refineTimerRef = useRef<number | null>(null);
+  const refineSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const lastFullRef = useRef<{ key: string; buf: PixelBuffer } | null>(null);
   const { windowRef, dragging, resetPosition, headerProps } = useDraggableDialog();
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      refineSeqRef.current++;
+    };
+  }, []);
 
   const proxyInfo = useMemo(() => {
     const proxy = downscalePixelBuffer(source, PREVIEW_MAX_SIDE);
@@ -845,12 +922,19 @@ export const PortraitRetouchModal: React.FC<PortraitModalProps> = ({ source, onL
     if (!onLivePreviewRef.current || !proxyInfo.isDownscaled) return;
     const key = paramsKeyRef.current;
     const snap = paramsRef.current;
+    const seq = ++refineSeqRef.current;
     refineTimerRef.current = window.setTimeout(() => {
       refineTimerRef.current = null;
-      if (isScrubbingRef.current || paramsKeyRef.current !== key) return;
-      const fullBuf = applyPortraitRetouch(source, snap);
-      lastFullRef.current = { key, buf: fullBuf };
-      onLivePreviewRef.current?.(fullBuf);
+      if (!mountedRef.current || isScrubbingRef.current || paramsKeyRef.current !== key || refineSeqRef.current !== seq) return;
+      void runPortraitRetouchInWorker(
+        source,
+        snap,
+        () => !mountedRef.current || paramsKeyRef.current !== key || refineSeqRef.current !== seq
+      ).then((fullBuf) => {
+        if (!fullBuf || !mountedRef.current || paramsKeyRef.current !== key || refineSeqRef.current !== seq) return;
+        lastFullRef.current = { key, buf: fullBuf };
+        onLivePreviewRef.current?.(fullBuf);
+      });
     }, FULL_REFINE_DELAY_MS);
   }, [source, proxyInfo.isDownscaled]);
 
@@ -971,13 +1055,24 @@ export const PortraitRetouchModal: React.FC<PortraitModalProps> = ({ source, onL
                 <button type="button" onClick={onClose} className="px-3 py-1.5 rounded bg-[#272a33]">Cancel</button>
                 <button
                   type="button"
+                  disabled={applying}
                   onClick={() => {
                     const cached = lastFullRef.current;
-                    onApply(cached && cached.key === paramsKey ? cached.buf : applyPortraitRetouch(source, p));
+                    if (cached && cached.key === paramsKey) {
+                      onApply(cached.buf);
+                      return;
+                    }
+                    if (applying) return;
+                    setApplying(true);
+                    void runPortraitRetouchInWorker(source, p, () => !mountedRef.current).then((res) => {
+                      if (res && mountedRef.current) onApply(res);
+                    }).finally(() => {
+                      if (mountedRef.current) setApplying(false);
+                    });
                   }}
-                  className="px-4 py-1.5 rounded bg-[#2563eb] text-white font-medium"
+                  className="px-4 py-1.5 rounded bg-[#2563eb] text-white font-medium disabled:opacity-50"
                 >
-                  Apply
+                  {applying ? 'Applying...' : 'Apply'}
                 </button>
               </div>
             </div>

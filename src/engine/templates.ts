@@ -1,5 +1,6 @@
 import { ColorMode, DocumentState, Layer } from './types';
 import { createPixelBuffer, defaultTransform } from './compositor';
+import { cloneLayersStructural } from './historyManager';
 
 export interface DesignTemplate {
   id: string;
@@ -787,12 +788,7 @@ export function createDocumentFromDimensions(
         id: `hist_init_${now}`,
         label: 'New Document',
         timestamp: now,
-        layers: layers.map((l) => ({
-          ...l,
-          transform: { ...l.transform },
-          pixels: l.pixels ? { width: l.pixels.width, height: l.pixels.height, data: new Uint8ClampedArray(l.pixels.data) } : undefined,
-          styles: JSON.parse(JSON.stringify(l.styles)),
-        })),
+        layers: cloneLayersStructural(layers),
         activeLayerId: layers[layers.length - 1]?.id ?? null,
         canvasWidth: width,
         canvasHeight: height,

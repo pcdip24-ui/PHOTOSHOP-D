@@ -666,6 +666,7 @@ export interface AppPreferences {
     historyStates: number;
     scratchDiskLabel: string;
     previewQuality: 'draft' | 'balanced' | 'high';
+    performanceMode?: 'auto' | 'low-end' | 'balanced' | 'high-quality';
   };
   tools: {
     cursorStyle: 'precise' | 'brush-circle' | 'crosshair';

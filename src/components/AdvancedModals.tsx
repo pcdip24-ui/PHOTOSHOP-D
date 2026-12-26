@@ -19,6 +19,8 @@ import {
   toPixels,
 } from '../engine/units';
 import { DragGripIndicator, useDraggableDialog } from './FloatingWindow';
+import { detectHardwareCapabilities, formatBytesCompact } from '../engine/performanceEngine';
+import { CloudInfrastructurePanel } from './CloudInfrastructurePanel';
 
 const COLOR_MODE_PROFILES: Record<ColorMode, string[]> = {
   RGB: ['sRGB IEC61966-2.1', 'Display P3', 'Adobe RGB (1998)'],
@@ -132,6 +134,10 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
                   { label: 'US Letter', w: 8.5, h: 11, u: 'in' as DimensionUnit, d: 300, mode: 'CMYK' as ColorMode },
                   { label: 'Photo 4×6 in', w: 4, h: 6, u: 'in' as DimensionUnit, d: 300, mode: 'RGB' as ColorMode },
                   { label: 'Business Card', w: 3.5, h: 2, u: 'in' as DimensionUnit, d: 300, mode: 'CMYK' as ColorMode },
+                  { label: 'Banner 36×24 in', w: 36, h: 24, u: 'in' as DimensionUnit, d: 100, mode: 'RGB' as ColorMode },
+                  { label: 'Poster 48×36 in', w: 48, h: 36, u: 'in' as DimensionUnit, d: 72, mode: 'CMYK' as ColorMode },
+                  { label: 'Banner 60×40 in', w: 60, h: 40, u: 'in' as DimensionUnit, d: 72, mode: 'CMYK' as ColorMode },
+                  { label: 'Billboard 72×48 in', w: 72, h: 48, u: 'in' as DimensionUnit, d: 72, mode: 'CMYK' as ColorMode },
                   { label: 'Banner 6×3 ft', w: 6, h: 3, u: 'ft' as DimensionUnit, d: 72, mode: 'CMYK' as ColorMode },
                 ].map((pr) => (
                   <button
@@ -263,6 +269,11 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
                 <div className="bg-[#14161a] border border-[#2c303a] rounded px-2.5 py-1.5 text-[11px] font-mono tabular-nums">
                   <div className="text-[10px] text-[#9ca3af] font-sans">Canvas Output</div>
                   <div className="text-white">{hasAllDims ? `${finalPxW} × ${finalPxH} px` : '-- × -- px'}</div>
+                  {hasAllDims && (
+                    <div className="text-[9.5px] text-emerald-400">
+                      Est. {formatBytesCompact(finalPxW * finalPxH * 4)} / layer
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -740,11 +751,19 @@ interface PreferencesModalProps {
   prefs: AppPreferences;
   onSave: (next: AppPreferences) => void;
   onClose: () => void;
+  onOpenPerformanceMonitor?: () => void;
+  onOpenCloudStorage?: () => void;
 }
 
-export const PreferencesModal: React.FC<PreferencesModalProps> = ({ prefs, onSave, onClose }) => {
+export const PreferencesModal: React.FC<PreferencesModalProps> = ({
+  prefs,
+  onSave,
+  onClose,
+  onOpenPerformanceMonitor,
+  onOpenCloudStorage,
+}) => {
   const [draft, setDraft] = useState<AppPreferences>(() => JSON.parse(JSON.stringify(prefs)));
-  const [tab, setTab] = useState<'general' | 'performance' | 'tools' | 'fileHandling' | 'guides' | 'transparency' | 'shortcuts'>('general');
+  const [tab, setTab] = useState<'general' | 'cloudInfra' | 'performance' | 'tools' | 'fileHandling' | 'guides' | 'transparency' | 'shortcuts'>('general');
   const [firebaseUser, setFirebaseUser] = useState<User | null>(() => auth.currentUser);
   const [syncing, setSyncing] = useState(false);
   const [cloudMsg, setCloudMsg] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
@@ -781,6 +800,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({ prefs, onSav
             {(
               [
                 ['general', 'General'],
+                ['cloudInfra', 'Cloud Infrastructure'],
                 ['performance', 'Performance'],
                 ['tools', 'Tools & Cursors'],
                 ['fileHandling', 'File Handling'],
@@ -1036,8 +1056,50 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({ prefs, onSav
               </>
             )}
 
+            {tab === 'cloudInfra' && (
+              <CloudInfrastructurePanel
+                prefs={draft}
+                firebaseUser={firebaseUser}
+                onOpenCloudStorage={onOpenCloudStorage}
+                onOpenPerformanceMonitor={onOpenPerformanceMonitor}
+              />
+            )}
+
             {tab === 'performance' && (
               <>
+                <label className="flex items-center justify-between">
+                  <span>Hardware Performance Mode</span>
+                  <select
+                    value={draft.performance.performanceMode ?? 'auto'}
+                    onChange={(e) => setDraft({ ...draft, performance: { ...draft.performance, performanceMode: e.target.value as AppPreferences['performance']['performanceMode'] } })}
+                    className="bg-[#14161a] border border-[#323640] rounded px-2 py-1"
+                  >
+                    <option value="auto">Auto (Adapt to Laptop / PC Specs)</option>
+                    <option value="low-end">Low-End PC Smooth Mode (Max FPS)</option>
+                    <option value="balanced">Balanced (Recommended)</option>
+                    <option value="high-quality">High Quality (Workstation)</option>
+                  </select>
+                </label>
+                {(() => {
+                  const hw = detectHardwareCapabilities();
+                  return (
+                    <div className="flex items-center justify-between gap-2 bg-[#14161a] border border-[#2c303a] rounded px-2.5 py-2 text-[11px]">
+                      <div className="text-[#9ca3af] font-mono">
+                        {hw.cpuCores} threads · {hw.deviceMemoryGb ? `~${hw.deviceMemoryGb}GB RAM` : 'RAM N/A'} ·{' '}
+                        {hw.webglVersion === 2 ? 'WebGL2 GPU' : hw.webglVersion === 1 ? 'WebGL1' : 'CPU Fallback'}
+                      </div>
+                      {onOpenPerformanceMonitor && (
+                        <button
+                          type="button"
+                          onClick={onOpenPerformanceMonitor}
+                          className="px-2 py-1 rounded bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-sans text-[10.5px] font-medium shrink-0 cursor-pointer"
+                        >
+                          Performance Monitor...
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
                 <label className="flex items-center justify-between">
                   <span>GPU Canvas Acceleration</span>
                   <input type="checkbox" checked={draft.performance.gpuAcceleration} onChange={(e) => setDraft({ ...draft, performance: { ...draft.performance, gpuAcceleration: e.target.checked } })} />

@@ -179,8 +179,8 @@ export function strokeSpotHealLine(
 
 // Content-Aware Removal over an arbitrary selection mask via iterative inward harmonic diffusion
 export function applyContentAwareFillSelection(buf: PixelBuffer, selection: SelectionMask): PixelBuffer {
-  const { width, height } = buf;
-  const out = new Uint8ClampedArray(buf.data);
+  const { width, height, data: src } = buf;
+  const out = new Uint8ClampedArray(src);
   const mask = selection.data;
   const bounds = selection.bounds ?? { x: 0, y: 0, width, height };
 
@@ -189,54 +189,64 @@ export function applyContentAwareFillSelection(buf: PixelBuffer, selection: Sele
   const x1 = Math.min(width - 2, bounds.x + bounds.width + 2);
   const y1 = Math.min(height - 2, bounds.y + bounds.height + 2);
 
-  // Initialize masked region with perimeter mean
+  // Initialize masked region with perimeter mean & collect active masked pixel indices once
   let sr = 0, sg = 0, sb = 0, count = 0;
+  const activePts: number[] = [];
   for (let y = y0; y <= y1; y++) {
+    const row = y * width;
     for (let x = x0; x <= x1; x++) {
-      const p = y * width + x;
-      if (mask[p] < 128) {
+      const p = row + x;
+      const m = mask[p];
+      if (m < 128) {
         const i = p * 4;
         sr += out[i];
         sg += out[i + 1];
         sb += out[i + 2];
         count++;
       }
-    }
-  }
-  if (count > 0) {
-    const mr = sr / count;
-    const mg = sg / count;
-    const mb = sb / count;
-    for (let y = y0; y <= y1; y++) {
-      for (let x = x0; x <= x1; x++) {
-        const p = y * width + x;
-        if (mask[p] > 128) {
-          const i = p * 4;
-          out[i] = clampByte(mr);
-          out[i + 1] = clampByte(mg);
-          out[i + 2] = clampByte(mb);
-        }
+      if (m >= 32) {
+        activePts.push(p);
       }
     }
   }
 
-  // Iterative Laplace diffusion
-  for (let iter = 0; iter < 24; iter++) {
-    for (let y = y0; y <= y1; y++) {
-      for (let x = x0; x <= x1; x++) {
-        const p = y * width + x;
-        if (mask[p] < 32) continue;
-        const w = mask[p] / 255;
+  if (count > 0) {
+    const mr = clampByte(sr / count);
+    const mg = clampByte(sg / count);
+    const mb = clampByte(sb / count);
+    for (let idx = 0; idx < activePts.length; idx++) {
+      const p = activePts[idx];
+      if (mask[p] > 128) {
         const i = p * 4;
-        const up = ((y - 1) * width + x) * 4;
-        const dn = ((y + 1) * width + x) * 4;
-        const lf = (y * width + (x - 1)) * 4;
-        const rt = (y * width + (x + 1)) * 4;
-        for (let c = 0; c < 3; c++) {
-          const avg = (out[up + c] + out[dn + c] + out[lf + c] + out[rt + c]) * 0.25;
-          out[i + c] = clampByte(buf.data[i + c] * (1 - w) + avg * w);
-        }
+        out[i] = mr;
+        out[i + 1] = mg;
+        out[i + 2] = mb;
       }
+    }
+  }
+
+  // Iterative Laplace diffusion over active masked pixels only (unrolled RGB)
+  const stride4 = width * 4;
+  const activeLen = activePts.length;
+  for (let iter = 0; iter < 24; iter++) {
+    for (let idx = 0; idx < activeLen; idx++) {
+      const p = activePts[idx];
+      const w = mask[p] * (1 / 255);
+      const iw = 1 - w;
+      const i = p * 4;
+      const up = i - stride4;
+      const dn = i + stride4;
+      const lf = i - 4;
+      const rt = i + 4;
+      const avgR = (out[up] + out[dn] + out[lf] + out[rt]) * 0.25;
+      const avgG = (out[up + 1] + out[dn + 1] + out[lf + 1] + out[rt + 1]) * 0.25;
+      const avgB = (out[up + 2] + out[dn + 2] + out[lf + 2] + out[rt + 2]) * 0.25;
+      const nr = src[i] * iw + avgR * w;
+      const ng = src[i + 1] * iw + avgG * w;
+      const nb = src[i + 2] * iw + avgB * w;
+      out[i] = nr <= 0 ? 0 : nr >= 255 ? 255 : (nr + 0.5) | 0;
+      out[i + 1] = ng <= 0 ? 0 : ng >= 255 ? 255 : (ng + 0.5) | 0;
+      out[i + 2] = nb <= 0 ? 0 : nb >= 255 ? 255 : (nb + 0.5) | 0;
     }
   }
 
@@ -1235,6 +1245,7 @@ export function applyPortraitRetouch(src: PixelBuffer, p: PortraitRetouchParams)
     const expLut = new Float32Array(6144);
     for (let i = 0; i < 6144; i++) expLut[i] = Math.exp(-(i << 5) / twoSigmaC);
 
+    const kernelStep = width * height > 1_200_000 ? 2 : 1;
     for (let y = radius; y < height - radius; y++) {
       const rowOff = y * width;
       for (let x = radius; x < width - radius; x++) {
@@ -1245,9 +1256,9 @@ export function applyPortraitRetouch(src: PixelBuffer, p: PortraitRetouchParams)
         if (!isSkinTone(r, g, b)) continue;
 
         let sr = 0, sg = 0, sb = 0, wSum = 0;
-        for (let dy = -radius; dy <= radius; dy++) {
+        for (let dy = -radius; dy <= radius; dy += kernelStep) {
           const nRow = (y + dy) * width;
-          for (let dx = -radius; dx <= radius; dx++) {
+          for (let dx = -radius; dx <= radius; dx += kernelStep) {
             const nIdx = (nRow + x + dx) * 4;
             const dr = data[nIdx] - r;
             const dg = data[nIdx + 1] - g;

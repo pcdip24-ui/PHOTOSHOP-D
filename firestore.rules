@@ -7,20 +7,6 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    function isValidLicenseKeyId(id) {
-      return id is string
-        && id.size() >= 6
-        && id.size() <= 64
-        && id.matches('^[A-Z0-9_\\-]+$');
-    }
-
-    function isValidUid(id) {
-      return id is string
-        && id.size() >= 1
-        && id.size() <= 128
-        && id.matches('^[a-zA-Z0-9_\\-]+$');
-    }
-
     function incoming() {
       return request.resource.data;
     }
@@ -37,11 +23,49 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isValidLicenseKeyId(id) {
+      return id is string
+        && id.size() >= 6
+        && id.size() <= 64
+        && id.matches('^[A-Z0-9_\\-]+$');
+    }
+
+    function isValidUid(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidProjectId(id) {
+      return id is string
+        && id.size() >= 3
+        && id.size() <= 80
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidLayerId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 80
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(uid) {
+      return isVerifiedEmail() && isValidUid(uid) && request.auth.uid == uid;
+    }
+
     function isAdmin() {
       return isVerifiedEmail() && (
         request.auth.token.email == 'pcdip24@gmail.com'
         || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
+    }
+
+    function ownsParentProject(projectId) {
+      return isVerifiedEmail()
+        && isValidProjectId(projectId)
+        && get(/databases/$(database)/documents/photoshop_d_projects/$(projectId)).data.ownerUid == request.auth.uid;
     }
 
     function isValidLicenseRecord(data, licenseKey) {
@@ -94,9 +118,161 @@ service cloud.firestore {
         && data.serverUpdatedAt == request.time;
     }
 
-    // Non-PII license validation records:
-    // Any device knowing an exact valid key ID can verify it via single-doc get;
-    // Listing all keys and any mutation are strictly restricted to verified Admin.
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'email', 'planTier', 'storageUsedBytes', 'storageQuotaBytes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'email', 'planTier', 'storageUsedBytes', 'storageQuotaBytes', 'createdAt', 'updatedAt'
+        ])
+        && isValidUid(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.email is string && data.email.size() <= 160
+        && data.planTier == 'free'
+        && data.storageUsedBytes is number && data.storageUsedBytes >= 0 && data.storageUsedBytes <= 2147483648
+        && data.storageQuotaBytes is number && data.storageQuotaBytes > 0 && data.storageQuotaBytes <= 2147483648
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidUserSettings(data, userId) {
+      return data.keys().hasAll([
+          'ownerUid', 'performanceMode', 'previewQuality', 'gpuAcceleration', 'autoBackupEnabled', 'memoryLimitMb', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'performanceMode', 'previewQuality', 'gpuAcceleration', 'autoBackupEnabled', 'memoryLimitMb', 'updatedAt'
+        ])
+        && isValidUid(data.ownerUid)
+        && data.ownerUid == userId
+        && data.ownerUid == request.auth.uid
+        && data.performanceMode in ['auto', 'low-end', 'balanced', 'high-quality']
+        && data.previewQuality in ['draft', 'balanced', 'high']
+        && data.gpuAcceleration is bool
+        && data.autoBackupEnabled is bool
+        && data.memoryLimitMb is number && data.memoryLimitMb >= 256 && data.memoryLimitMb <= 16384
+        && data.updatedAt == request.time;
+    }
+
+    function isValidRecoverySession(data, userId) {
+      return data.keys().hasAll([
+          'ownerUid', 'projectId', 'docName', 'layerCount', 'lastCheckpointSeq', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'projectId', 'docName', 'layerCount', 'lastCheckpointSeq', 'updatedAt'
+        ])
+        && isValidUid(data.ownerUid)
+        && data.ownerUid == userId
+        && data.ownerUid == request.auth.uid
+        && isValidProjectId(data.projectId)
+        && data.docName is string && data.docName.size() >= 1 && data.docName.size() <= 140
+        && data.layerCount is number && data.layerCount >= 0 && data.layerCount <= 500
+        && data.lastCheckpointSeq is number && data.lastCheckpointSeq >= 0
+        && data.updatedAt == request.time;
+    }
+
+    function isValidCloudProjectMeta(data, projectId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'name', 'width', 'height', 'dpi', 'colorMode', 'layerCount', 'version', 'sizeBytes', 'checksum', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'name', 'width', 'height', 'dpi', 'colorMode', 'layerCount', 'version', 'sizeBytes', 'checksum', 'updatedAt'
+        ])
+        && isValidProjectId(data.id)
+        && data.id == projectId
+        && isValidUid(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
+        && data.width is number && data.width > 0 && data.width <= 16000
+        && data.height is number && data.height > 0 && data.height <= 16000
+        && data.dpi is number && data.dpi >= 1 && data.dpi <= 1200
+        && data.colorMode is string && data.colorMode.size() >= 1 && data.colorMode.size() <= 16
+        && data.layerCount is number && data.layerCount >= 0 && data.layerCount <= 500
+        && data.version is number && data.version >= 1
+        && data.sizeBytes is number && data.sizeBytes >= 0 && data.sizeBytes <= 67108864
+        && data.checksum is string && data.checksum.size() >= 1 && data.checksum.size() <= 64
+        && data.updatedAt == request.time;
+    }
+
+    function isValidCloudProjectVersion(data) {
+      return data.keys().hasAll(['ownerUid', 'version', 'summary', 'sizeBytes', 'checksum', 'createdAt'])
+        && data.keys().hasOnly(['ownerUid', 'version', 'summary', 'sizeBytes', 'checksum', 'createdAt'])
+        && isValidUid(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.version is number && data.version >= 1
+        && data.summary is string && data.summary.size() <= 120
+        && data.sizeBytes is number && data.sizeBytes >= 0 && data.sizeBytes <= 67108864
+        && data.checksum is string && data.checksum.size() >= 1 && data.checksum.size() <= 64
+        && data.createdAt == request.time;
+    }
+
+    function isValidLayerMeta(data, layerId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'name', 'layerType', 'visible', 'opacity', 'orderIndex', 'assetRefId', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'name', 'layerType', 'visible', 'opacity', 'orderIndex', 'assetRefId', 'updatedAt'
+        ])
+        && isValidLayerId(data.id)
+        && data.id == layerId
+        && isValidUid(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.layerType is string && data.layerType.size() >= 1 && data.layerType.size() <= 24
+        && data.visible is bool
+        && data.opacity is number && data.opacity >= 0 && data.opacity <= 100
+        && data.orderIndex is number && data.orderIndex >= 0 && data.orderIndex <= 500
+        && data.assetRefId is string && data.assetRefId.size() <= 80
+        && data.updatedAt == request.time;
+    }
+
+    function isValidProjectAssetRef(data, assetId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'storagePath', 'namespace', 'mimeType', 'sizeBytes', 'checksum', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'storagePath', 'namespace', 'mimeType', 'sizeBytes', 'checksum', 'createdAt'
+        ])
+        && isValidProjectId(data.id)
+        && data.id == assetId
+        && isValidUid(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.storagePath is string && data.storagePath.size() >= 1 && data.storagePath.size() <= 240
+        && data.namespace in ['profiles', 'projects', 'assets', 'thumbnails', 'backups', 'exports']
+        && data.mimeType is string && data.mimeType.size() <= 80
+        && data.sizeBytes is number && data.sizeBytes >= 0 && data.sizeBytes <= 67108864
+        && data.checksum is string && data.checksum.size() >= 1 && data.checksum.size() <= 64
+        && data.createdAt == request.time;
+    }
+
+    function isValidRenderJobMeta(data, jobId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'projectId', 'jobType', 'computeTarget', 'status', 'progress', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'projectId', 'jobType', 'computeTarget', 'status', 'progress', 'createdAt', 'updatedAt'
+        ])
+        && isValidProjectId(data.id)
+        && data.id == jobId
+        && isValidUid(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && isValidProjectId(data.projectId)
+        && data.jobType is string && data.jobType.size() >= 1 && data.jobType.size() <= 32
+        && data.computeTarget in ['cloud-cpu', 'cloud-gpu', 'local-cpu', 'local-gpu']
+        && data.status in ['queued', 'running', 'completed', 'failed', 'cancelled']
+        && data.progress is number && data.progress >= 0 && data.progress <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    // Trusted Admin Role Docs (immutable from client SDK)
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidUid(adminId) && request.auth.uid == adminId;
+      allow list, create, update, delete: if false;
+    }
+
+    // Non-PII license validation records
     match /photoshop_d_licenses/{licenseKey} {
       allow get: if isValidLicenseKeyId(licenseKey);
       allow list: if isAdmin();
@@ -135,10 +311,158 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidLicenseKeyId(licenseKey);
     }
 
-    // Trusted Admin Role Docs (immutable from client SDK)
-    match /admins/{adminId} {
-      allow get: if isSignedIn() && isValidUid(adminId) && request.auth.uid == adminId;
-      allow list, create, update, delete: if false;
+    // Isolated User Profiles, Settings & Crash Recovery Sessions (strictly owner/admin)
+    match /photoshop_d_users/{userId} {
+      allow get: if (isOwner(userId) || isAdmin()) && isValidUid(userId);
+      allow list: if isAdmin();
+      allow create: if isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidUserProfile(incoming(), userId)
+        && (isOwner(userId) || isAdmin())
+        && incoming().uid == existing().uid
+        && incoming().planTier == existing().planTier
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'email', 'storageUsedBytes', 'storageQuotaBytes', 'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) || isAdmin();
+
+      match /settings/{settingId} {
+        allow get: if (isOwner(userId) || isAdmin()) && isValidLayerId(settingId);
+        allow list: if isOwner(userId) || isAdmin();
+        allow create: if isOwner(userId)
+          && isValidLayerId(settingId)
+          && isValidUserSettings(incoming(), userId)
+          && existsAfter(/databases/$(database)/documents/photoshop_d_users/$(userId));
+        allow update: if isValidUserSettings(incoming(), userId)
+          && (isOwner(userId) || isAdmin())
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'performanceMode', 'previewQuality', 'gpuAcceleration', 'autoBackupEnabled', 'memoryLimitMb', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) || isAdmin();
+      }
+
+      match /recovery/{sessionId} {
+        allow get: if (isOwner(userId) || isAdmin()) && isValidProjectId(sessionId);
+        allow list: if isOwner(userId) || isAdmin();
+        allow create: if isOwner(userId)
+          && isValidProjectId(sessionId)
+          && isValidRecoverySession(incoming(), userId)
+          && existsAfter(/databases/$(database)/documents/photoshop_d_users/$(userId));
+        allow update: if isValidRecoverySession(incoming(), userId)
+          && (isOwner(userId) || isAdmin())
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().projectId == existing().projectId
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'docName', 'layerCount', 'lastCheckpointSeq', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) || isAdmin();
+      }
+    }
+
+    // Owner-scoped Cloud Project Metadata (no pixel blobs stored in Firestore)
+    match /photoshop_d_projects/{projectId} {
+      allow get: if isVerifiedEmail() && isValidProjectId(projectId)
+        && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedEmail() && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedEmail() && isValidProjectId(projectId)
+        && isValidCloudProjectMeta(incoming(), projectId);
+      allow update: if isValidCloudProjectMeta(incoming(), projectId)
+        && (existing().ownerUid == request.auth.uid || isAdmin())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().version >= existing().version
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'width', 'height', 'dpi', 'colorMode', 'layerCount', 'version', 'sizeBytes', 'checksum', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedEmail() && isValidProjectId(projectId)
+        && (existing().ownerUid == request.auth.uid || isAdmin());
+
+      match /versions/{versionId} {
+        allow get: if isVerifiedEmail() && isValidProjectId(projectId)
+          && isValidLayerId(versionId)
+          && (ownsParentProject(projectId) || isAdmin());
+        allow list: if isVerifiedEmail()
+          && (existing().ownerUid == request.auth.uid || isAdmin());
+        allow create: if isVerifiedEmail() && isValidProjectId(projectId)
+          && isValidLayerId(versionId)
+          && isValidCloudProjectVersion(incoming())
+          && existsAfter(/databases/$(database)/documents/photoshop_d_projects/$(projectId));
+        allow update, delete: if false;
+      }
+
+      match /layers/{layerId} {
+        allow get: if isVerifiedEmail() && isValidProjectId(projectId)
+          && isValidLayerId(layerId)
+          && (ownsParentProject(projectId) || isAdmin());
+        allow list: if isVerifiedEmail()
+          && (existing().ownerUid == request.auth.uid || isAdmin());
+        allow create: if isVerifiedEmail() && isValidProjectId(projectId)
+          && isValidLayerId(layerId)
+          && isValidLayerMeta(incoming(), layerId)
+          && existsAfter(/databases/$(database)/documents/photoshop_d_projects/$(projectId));
+        allow update: if isValidLayerMeta(incoming(), layerId)
+          && (ownsParentProject(projectId) || isAdmin())
+          && incoming().id == existing().id
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'layerType', 'visible', 'opacity', 'orderIndex', 'assetRefId', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedEmail() && isValidProjectId(projectId)
+          && isValidLayerId(layerId)
+          && (ownsParentProject(projectId) || isAdmin());
+      }
+
+      match /assets/{assetId} {
+        allow get: if isVerifiedEmail() && isValidProjectId(projectId)
+          && isValidProjectId(assetId)
+          && (ownsParentProject(projectId) || isAdmin());
+        allow list: if isVerifiedEmail()
+          && (existing().ownerUid == request.auth.uid || isAdmin());
+        allow create: if isVerifiedEmail() && isValidProjectId(projectId)
+          && isValidProjectId(assetId)
+          && isValidProjectAssetRef(incoming(), assetId)
+          && existsAfter(/databases/$(database)/documents/photoshop_d_projects/$(projectId));
+        allow update: if isVerifiedEmail()
+          && isValidProjectId(projectId)
+          && isValidProjectAssetRef(incoming(), assetId)
+          && (ownsParentProject(projectId) || isAdmin())
+          && incoming().id == existing().id
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'storagePath', 'namespace', 'mimeType', 'sizeBytes', 'checksum'
+          ]);
+        allow delete: if isVerifiedEmail() && isValidProjectId(projectId)
+          && isValidProjectId(assetId)
+          && (ownsParentProject(projectId) || isAdmin());
+      }
+    }
+
+    // Owner-scoped Rendering & Processing Jobs with Terminal State Locking
+    match /photoshop_d_jobs/{jobId} {
+      allow get: if isVerifiedEmail() && isValidProjectId(jobId)
+        && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedEmail()
+        && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedEmail() && isValidProjectId(jobId)
+        && isValidRenderJobMeta(incoming(), jobId)
+        && incoming().createdAt == request.time
+        && incoming().status == 'queued';
+      allow update: if isValidRenderJobMeta(incoming(), jobId)
+        && (isAdmin() || (
+          existing().ownerUid == request.auth.uid
+          && !(existing().status in ['completed', 'failed', 'cancelled'])
+        ))
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().projectId == existing().projectId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progress', 'computeTarget', 'updatedAt']);
+      allow delete: if isVerifiedEmail() && isValidProjectId(jobId)
+        && (existing().ownerUid == request.auth.uid || isAdmin());
     }
   }
 }

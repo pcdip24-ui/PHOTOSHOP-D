@@ -5,132 +5,170 @@
       "description": "Non-PII Photoshop.D device locker license key record used for key validation and expiry enforcement.",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "description": "Normalized uppercase license key identifier.",
-          "minLength": 6,
-          "maxLength": 64,
-          "pattern": "^[A-Z0-9_\\-]+$"
-        },
-        "key": {
-          "type": "string",
-          "description": "License key string entered in the Device Locker.",
-          "minLength": 6,
-          "maxLength": 64,
-          "pattern": "^[A-Z0-9_\\-]+$"
-        },
-        "customerLabel": {
-          "type": "string",
-          "description": "Non-PII customer display label.",
-          "minLength": 1,
-          "maxLength": 100
-        },
-        "durationMinutes": {
-          "type": "number",
-          "description": "Configured validity duration in minutes."
-        },
-        "createdAt": {
-          "type": "number",
-          "description": "Creation epoch timestamp in milliseconds."
-        },
-        "expiresAt": {
-          "type": "number",
-          "description": "Expiration epoch timestamp in milliseconds."
-        },
-        "active": {
-          "type": "boolean",
-          "description": "Whether the license key is currently enabled by Admin."
-        },
-        "serverUpdatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp of creation or last update."
-        }
+        "id": { "type": "string", "minLength": 6, "maxLength": 64, "pattern": "^[A-Z0-9_\\-]+$" },
+        "key": { "type": "string", "minLength": 6, "maxLength": 64, "pattern": "^[A-Z0-9_\\-]+$" },
+        "customerLabel": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "durationMinutes": { "type": "number" },
+        "createdAt": { "type": "number" },
+        "expiresAt": { "type": "number" },
+        "active": { "type": "boolean" },
+        "serverUpdatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "id",
-        "key",
-        "customerLabel",
-        "durationMinutes",
-        "createdAt",
-        "expiresAt",
-        "active",
-        "serverUpdatedAt"
-      ]
+      "required": ["id", "key", "customerLabel", "durationMinutes", "createdAt", "expiresAt", "active", "serverUpdatedAt"]
     },
     "CustomerProfile": {
       "title": "CustomerProfile",
       "description": "Isolated PII customer contact record linked to a Photoshop.D license key. Accessible only by verified Admin.",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "description": "Normalized license key identifier matching LicenseRecord.",
-          "minLength": 6,
-          "maxLength": 64,
-          "pattern": "^[A-Z0-9_\\-]+$"
-        },
-        "licenseKey": {
-          "type": "string",
-          "description": "Associated license key.",
-          "minLength": 6,
-          "maxLength": 64,
-          "pattern": "^[A-Z0-9_\\-]+$"
-        },
-        "customerName": {
-          "type": "string",
-          "description": "Customer full name.",
-          "minLength": 1,
-          "maxLength": 120
-        },
-        "email": {
-          "type": "string",
-          "description": "Customer email address.",
-          "maxLength": 160
-        },
-        "phone": {
-          "type": "string",
-          "description": "Customer phone number.",
-          "maxLength": 40
-        },
-        "address": {
-          "type": "string",
-          "description": "Customer physical or city address.",
-          "maxLength": 300
-        },
-        "createdAt": {
-          "type": "number",
-          "description": "Creation epoch timestamp in milliseconds."
-        },
-        "serverUpdatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp of creation or last update."
-        }
+        "id": { "type": "string", "minLength": 6, "maxLength": 64, "pattern": "^[A-Z0-9_\\-]+$" },
+        "licenseKey": { "type": "string", "minLength": 6, "maxLength": 64, "pattern": "^[A-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "address": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "number" },
+        "serverUpdatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "id",
-        "licenseKey",
-        "customerName",
-        "email",
-        "phone",
-        "address",
-        "createdAt",
-        "serverUpdatedAt"
-      ]
+      "required": ["id", "licenseKey", "customerName", "email", "phone", "address", "createdAt", "serverUpdatedAt"]
     },
     "AdminUser": {
       "title": "AdminUser",
       "description": "Trusted administrator marker document keyed by Firebase Auth UID.",
       "type": "object",
       "properties": {
-        "role": {
-          "type": "string",
-          "enum": ["admin"],
-          "maxLength": 16
-        }
+        "role": { "type": "string", "enum": ["admin"], "maxLength": 16 }
       },
       "required": ["role"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user profile metadata scoped strictly to the owning verified Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 160 },
+        "planTier": { "type": "string", "enum": ["free"], "maxLength": 16 },
+        "storageUsedBytes": { "type": "number" },
+        "storageQuotaBytes": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "planTier", "storageUsedBytes", "storageQuotaBytes", "createdAt", "updatedAt"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "User workspace and performance profile settings stored under /photoshop_d_users/{userId}/settings.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "performanceMode": { "type": "string", "enum": ["auto", "low-end", "balanced", "high-quality"], "maxLength": 24 },
+        "previewQuality": { "type": "string", "enum": ["draft", "balanced", "high"], "maxLength": 16 },
+        "gpuAcceleration": { "type": "boolean" },
+        "autoBackupEnabled": { "type": "boolean" },
+        "memoryLimitMb": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "performanceMode", "previewQuality", "gpuAcceleration", "autoBackupEnabled", "memoryLimitMb", "updatedAt"]
+    },
+    "RecoverySession": {
+      "title": "RecoverySession",
+      "description": "Lightweight crash-recovery metadata referencing latest local/cloud project checkpoint.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 3, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "docName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "layerCount": { "type": "number" },
+        "lastCheckpointSeq": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "projectId", "docName", "layerCount", "lastCheckpointSeq", "updatedAt"]
+    },
+    "CloudProjectMeta": {
+      "title": "CloudProjectMeta",
+      "description": "Cloud project metadata record stored in Firestore (pixel assets live in chunked server storage).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "width": { "type": "number" },
+        "height": { "type": "number" },
+        "dpi": { "type": "number" },
+        "colorMode": { "type": "string", "maxLength": 16 },
+        "layerCount": { "type": "number" },
+        "version": { "type": "number" },
+        "sizeBytes": { "type": "number" },
+        "checksum": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "name", "width", "height", "dpi", "colorMode", "layerCount", "version", "sizeBytes", "checksum", "updatedAt"]
+    },
+    "CloudProjectVersion": {
+      "title": "CloudProjectVersion",
+      "description": "Immutable version snapshot metadata under a cloud project.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "version": { "type": "number" },
+        "summary": { "type": "string", "maxLength": 120 },
+        "sizeBytes": { "type": "number" },
+        "checksum": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "version", "summary", "sizeBytes", "checksum", "createdAt"]
+    },
+    "LayerMeta": {
+      "title": "LayerMeta",
+      "description": "Compact layer metadata record under a cloud project (no raw pixel buffers).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "layerType": { "type": "string", "maxLength": 24 },
+        "visible": { "type": "boolean" },
+        "opacity": { "type": "number" },
+        "orderIndex": { "type": "number" },
+        "assetRefId": { "type": "string", "maxLength": 80 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "name", "layerType", "visible", "opacity", "orderIndex", "assetRefId", "updatedAt"]
+    },
+    "ProjectAssetRef": {
+      "title": "ProjectAssetRef",
+      "description": "Pointer reference to an asset stored in chunked server or bucket object storage.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storagePath": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "namespace": { "type": "string", "enum": ["profiles", "projects", "assets", "thumbnails", "backups", "exports"], "maxLength": 24 },
+        "mimeType": { "type": "string", "maxLength": 80 },
+        "sizeBytes": { "type": "number" },
+        "checksum": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "storagePath", "namespace", "mimeType", "sizeBytes", "checksum", "createdAt"]
+    },
+    "RenderJobMeta": {
+      "title": "RenderJobMeta",
+      "description": "Owner-scoped cloud processing or rendering job tracking metadata with terminal-state locking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 3, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "jobType": { "type": "string", "maxLength": 32 },
+        "computeTarget": { "type": "string", "enum": ["cloud-cpu", "cloud-gpu", "local-cpu", "local-gpu"], "maxLength": 24 },
+        "status": { "type": "string", "enum": ["queued", "running", "completed", "failed", "cancelled"], "maxLength": 24 },
+        "progress": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "projectId", "jobType", "computeTarget", "status", "progress", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -145,6 +183,38 @@
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminUser" },
       "description": "Verified administrator role documents."
+    },
+    "/photoshop_d_users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-scoped private user profile metadata."
+    },
+    "/photoshop_d_users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "Owner-scoped workspace and hardware performance settings."
+    },
+    "/photoshop_d_users/{userId}/recovery/{sessionId}": {
+      "schema": { "$ref": "#/entities/RecoverySession" },
+      "description": "Owner-scoped crash recovery session metadata."
+    },
+    "/photoshop_d_projects/{projectId}": {
+      "schema": { "$ref": "#/entities/CloudProjectMeta" },
+      "description": "Owner-scoped cloud project metadata records."
+    },
+    "/photoshop_d_projects/{projectId}/versions/{versionId}": {
+      "schema": { "$ref": "#/entities/CloudProjectVersion" },
+      "description": "Owner-scoped immutable version history metadata records."
+    },
+    "/photoshop_d_projects/{projectId}/layers/{layerId}": {
+      "schema": { "$ref": "#/entities/LayerMeta" },
+      "description": "Owner-scoped layer metadata under a cloud project (no pixel blobs)."
+    },
+    "/photoshop_d_projects/{projectId}/assets/{assetId}": {
+      "schema": { "$ref": "#/entities/ProjectAssetRef" },
+      "description": "Owner-scoped references to files in object storage."
+    },
+    "/photoshop_d_jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/RenderJobMeta" },
+      "description": "Owner-scoped background processing and rendering job tracking."
     }
   }
 }
