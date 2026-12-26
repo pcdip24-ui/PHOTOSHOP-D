@@ -219,6 +219,35 @@ app.get("/api/cloud/status", rateLimit(180), (req, res) => {
         storageWarningActive: storage.warningActive,
         storageHardStopActive: storage.hardStopActive,
       },
+      freeTierTargets: {
+        serverRam: {
+          targetMinGb: 16,
+          targetPreferredGb: 32,
+          actualTotalMb: queue.totalMemMb,
+          actualFreeMb: queue.freeMemMb,
+          actualProcessRssMb: queue.memoryRssMb,
+          meetsTarget: queue.totalMemMb >= 16 * 1024,
+          note:
+            queue.totalMemMb >= 16 * 1024
+              ? "Shared host RAM reported by OS meets 16 GB+ (shared container limits still apply)."
+              : `No free dedicated 16–32 GB VM is available. Actual runtime reports ${queue.totalMemMb} MB total OS RAM (free tier).`,
+        },
+        storage: {
+          targetTb: 5,
+          actualQuotaMb: storage.quotaMb,
+          actualUsedMb: storage.usedMb,
+          firestoreFreeTierNote: "Firestore Spark/free quota active for metadata only (no pixel blobs).",
+          meetsTarget: false,
+          note: "5 TB free SSD storage is not available without paid plans. App uses a strict free-tier local chunked quota with 80% warning and 100% hard stop.",
+        },
+        gpu: {
+          target: "Free Cloud GPU",
+          available: queue.gpuWorkerConfigured,
+          note: queue.gpuWorkerConfigured
+            ? "External GPU worker URL configured (verify billing independently)."
+            : "No free cloud GPU is available on the free tier. Local WebGL2/WebGPU + CPU fallback active.",
+        },
+      },
       storageNamespaces: STORAGE_NAMESPACES,
       ownerNamespacePaths: getOwnerNamespacePaths(ownerId),
     },
@@ -464,6 +493,14 @@ app.get("/api/jobs/status", rateLimit(180), (_req, res) => {
 });
 
 app.post("/api/jobs", rateLimit(90), (req, res) => {
+  const storage = cloudStorage.getStorageStats();
+  if (storage.hardStopActive) {
+    res.status(507).json({
+      error: "FREE_QUOTA_EXHAUSTED",
+      message: "Optional cloud background job paused because the free-tier storage quota is full. Local editing remains unaffected.",
+    });
+    return;
+  }
   const body = req.body as {
     type?: string;
     priority?: string;

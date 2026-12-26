@@ -146,7 +146,16 @@ import {
 import { recordHistoryEntry } from './engine/historyManager';
 import { applyCropToDocumentState } from './engine/cropAndVector';
 import { DragGripIndicator, DraggableModalShell } from './components/FloatingWindow';
-import { DIMENSION_UNITS, DimensionUnit, clampCanvasPixels, convertUnitValue, fromPixels, toPixels } from './engine/units';
+import { DIMENSION_UNITS, DimensionUnit, clampCanvasPixels, convertUnitValue, formatPhysicalDimensions, formatZoomPct, fromPixels, toPixels } from './engine/units';
+import {
+  BROWSER_SINGLE_CANVAS_MAX_DIM,
+  BROWSER_SINGLE_CANVAS_MAX_PIXELS,
+  computeFitSelectionViewport,
+  computeFitZoomForViewport,
+  MAX_ZOOM,
+  MIN_ZOOM,
+} from './engine/largeFormatEngine';
+import { exportDocumentInStrips, TiledExportProgress } from './engine/tiledExporter';
 import {
   PAINTING_OPACITY_TOOLS,
   PHOTOSHOP_BLEND_MODE_SHORTCUTS,
@@ -502,6 +511,8 @@ export default function App() {
   const [fillOpacityInput, setFillOpacityInput] = useState(100);
   const [strokeWidthInput, setStrokeWidthInput] = useState(4);
   const [fuzzinessInput, setFuzzinessInput] = useState(40);
+  const [tiledExportProgress, setTiledExportProgress] = useState<TiledExportProgress | null>(null);
+  const tiledExportCancelRef = useRef<boolean>(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const linkedFileHandlesRef = useRef<Map<string, LinkedFileInfo>>(new Map());
@@ -584,12 +595,14 @@ export default function App() {
     notify(dataUrl ? 'Profile picture updated successfully!' : 'Profile picture removed');
   }, [notify]);
 
-  const computeFitZoom = useCallback((docW: number, docH: number) => {
-    const availW = Math.max(240, window.innerWidth - 420);
-    const availH = Math.max(200, window.innerHeight - 170);
-    const z = Math.min(availW / Math.max(1, docW), availH / Math.max(1, docH)) * 0.92;
-    return Number(Math.max(0.08, Math.min(2, z)).toFixed(2));
-  }, []);
+  const computeFitZoom = useCallback(
+    (docW: number, docH: number, mode: 'contain' | 'width' | 'height' = 'contain') => {
+      const availW = Math.max(240, window.innerWidth - 420);
+      const availH = Math.max(200, window.innerHeight - 170);
+      return computeFitZoomForViewport(docW, docH, availW, availH, mode, 0.92);
+    },
+    []
+  );
 
   // Auto-show 8-handle crop boundary (or 4-corner perspective quad) when Crop tool is selected
   useEffect(() => {
@@ -1838,6 +1851,40 @@ export default function App() {
   const handleExportFormat = useCallback(
     async (format: ExportFormat, quality = 0.92) => {
       if (!activeDoc) return;
+      const exceedsSingle =
+        activeDoc.width > BROWSER_SINGLE_CANVAS_MAX_DIM ||
+        activeDoc.height > BROWSER_SINGLE_CANVAS_MAX_DIM ||
+        activeDoc.width * activeDoc.height > BROWSER_SINGLE_CANVAS_MAX_PIXELS;
+
+      if (exceedsSingle && (format === 'png' || format === 'jpg')) {
+        tiledExportCancelRef.current = false;
+        setTiledExportProgress({
+          completed: 0,
+          total: 1,
+          pct: 0,
+          label: 'Planning exact-resolution strip export...',
+          currentStripWidth: Math.min(4096, activeDoc.width),
+          currentStripHeight: Math.min(2048, activeDoc.height),
+        });
+        try {
+          const result = await exportDocumentInStrips(activeDoc, format, {
+            quality,
+            onProgress: (p) => setTiledExportProgress(p),
+            isCancelled: () => tiledExportCancelRef.current,
+          });
+          if (result.cancelled) {
+            notify('Strip export cancelled');
+          } else {
+            notify(`Exported ${result.exportedCount} full-resolution ${format.toUpperCase()} tiles + manifest`);
+          }
+        } catch (err: unknown) {
+          notify(err instanceof Error ? err.message : 'Tiled export failed.', 'error');
+        } finally {
+          window.setTimeout(() => setTiledExportProgress(null), 600);
+        }
+        return;
+      }
+
       try {
         const { blob, extension } = await exportDocumentAsBlob(activeDoc, format, quality);
         const url = URL.createObjectURL(blob);
@@ -3312,12 +3359,12 @@ export default function App() {
         // View & Navigation
         if (!alt && (e.key === '=' || e.key === '+' || code === 'Equal' || code === 'NumpadAdd')) {
           e.preventDefault();
-          updateDocument((d) => ({ ...d, zoom: Math.min(32, d.zoom * 1.25) }));
+          updateDocument((d) => ({ ...d, zoom: Math.min(MAX_ZOOM, d.zoom * 1.25) }));
           return;
         }
         if (!alt && (e.key === '-' || code === 'Minus' || code === 'NumpadSubtract')) {
           e.preventDefault();
-          updateDocument((d) => ({ ...d, zoom: Math.max(0.1, d.zoom * 0.8) }));
+          updateDocument((d) => ({ ...d, zoom: Math.max(MIN_ZOOM, d.zoom * 0.8) }));
           return;
         }
         if (!alt && !shift && (e.key === '0' || code === 'Digit0' || code === 'Numpad0')) {
@@ -4199,10 +4246,25 @@ export default function App() {
       id: 'view',
       label: 'View',
       items: [
-        { label: 'Zoom In', shortcut: 'Ctrl++', action: () => updateDocument((d) => ({ ...d, zoom: Math.min(32, d.zoom * 1.25) })) },
-        { label: 'Zoom Out', shortcut: 'Ctrl+-', action: () => updateDocument((d) => ({ ...d, zoom: Math.max(0.1, d.zoom * 0.8) })) },
+        { label: 'Zoom In', shortcut: 'Ctrl++', action: () => updateDocument((d) => ({ ...d, zoom: Math.min(MAX_ZOOM, d.zoom * 1.25) })) },
+        { label: 'Zoom Out', shortcut: 'Ctrl+-', action: () => updateDocument((d) => ({ ...d, zoom: Math.max(MIN_ZOOM, d.zoom * 0.8) })) },
         { label: 'Actual Pixels (100%)', action: () => updateDocument((d) => ({ ...d, zoom: 1, panX: 0, panY: 0, rotation: 0 })) },
-        { label: 'Fit on Screen', action: () => updateDocument((d) => ({ ...d, zoom: computeFitZoom(d.width, d.height), panX: 0, panY: 0, rotation: 0 })) },
+        { label: 'Fit on Screen', shortcut: 'Ctrl+0', action: () => updateDocument((d) => ({ ...d, zoom: computeFitZoom(d.width, d.height, 'contain'), panX: 0, panY: 0, rotation: 0 })) },
+        { label: 'Fit Width', action: () => updateDocument((d) => ({ ...d, zoom: computeFitZoom(d.width, d.height, 'width'), panX: 0, panY: 0 })) },
+        { label: 'Fit Height', action: () => updateDocument((d) => ({ ...d, zoom: computeFitZoom(d.width, d.height, 'height'), panX: 0, panY: 0 })) },
+        {
+          label: 'Fit Selected Object',
+          action: () => {
+            updateDocument((d) => {
+              const active = d.layers.find((l) => l.id === d.activeLayerId);
+              if (!active) return d;
+              const bounds = getLayerBounds(active, d.width, d.height);
+              const availW = Math.max(240, window.innerWidth - 420);
+              const availH = Math.max(200, window.innerHeight - 170);
+              return { ...d, ...computeFitSelectionViewport(bounds, d.width, d.height, availW, availH) };
+            });
+          },
+        },
         { divider: true, label: '' },
         {
           label: 'Rulers',
@@ -4906,22 +4968,25 @@ export default function App() {
       <footer className="h-7 bg-[#1b1d22] border-t border-[#2b2e36] px-2 sm:px-3 flex items-center justify-between gap-2 text-[10.5px] sm:text-[11px] text-[#9ca3af] shrink-0 select-none overflow-x-auto scrollbar-none">
         <div className="flex items-center gap-2 sm:gap-4 shrink-0">
           <div className="flex items-center gap-1">
-            <button type="button" onClick={() => updateDocument((d) => ({ ...d, zoom: Math.max(0.1, d.zoom * 0.85) }))} className="hover:text-white">
+            <button type="button" onClick={() => updateDocument((d) => ({ ...d, zoom: Math.max(MIN_ZOOM, d.zoom * 0.8) }))} className="hover:text-white">
               <ZoomOut className="w-3.5 h-3.5" />
             </button>
-            <span className="font-mono tabular-nums text-[#e5e7eb] w-11 text-center">{Math.round(activeDoc.zoom * 100)}%</span>
-            <button type="button" onClick={() => updateDocument((d) => ({ ...d, zoom: Math.min(32, d.zoom * 1.15) }))} className="hover:text-white">
+            <span className="font-mono tabular-nums text-[#e5e7eb] w-12 text-center">{formatZoomPct(activeDoc.zoom)}</span>
+            <button type="button" onClick={() => updateDocument((d) => ({ ...d, zoom: Math.min(MAX_ZOOM, d.zoom * 1.25) }))} className="hover:text-white">
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
-            <button type="button" onClick={() => updateDocument((d) => ({ ...d, zoom: 1, panX: 0, panY: 0, rotation: 0 }))} title="Reset View (100%)" className="hover:text-white ml-1">
+            <button type="button" onClick={() => updateDocument((d) => ({ ...d, zoom: computeFitZoom(d.width, d.height, 'contain'), panX: 0, panY: 0, rotation: 0 }))} title="Fit Page to Screen (Ctrl+0)" className="hover:text-white ml-1">
               <Maximize2 className="w-3 h-3" />
             </button>
           </div>
           <span className="hidden md:inline font-mono tabular-nums whitespace-nowrap">
             Doc:{' '}
-            {preferences.guidesAndGrids.units === 'in' || preferences.guidesAndGrids.units === 'cm'
+            {preferences.guidesAndGrids.units === 'in' || preferences.guidesAndGrids.units === 'cm' || preferences.guidesAndGrids.units === 'ft'
               ? `${fromPixels(activeDoc.width, preferences.guidesAndGrids.units, activeDoc.dpi)} × ${fromPixels(activeDoc.height, preferences.guidesAndGrids.units, activeDoc.dpi)} ${preferences.guidesAndGrids.units}`
-              : `${activeDoc.width} × ${activeDoc.height} px`}{' '}
+              : `${activeDoc.width.toLocaleString()} × ${activeDoc.height.toLocaleString()} px`}{' '}
+            {Math.max(activeDoc.width, activeDoc.height) > 4096
+              ? `(${formatPhysicalDimensions(activeDoc.width, activeDoc.height, activeDoc.dpi).split(' (')[0]}) `
+              : ''}
             · {activeDoc.dpi} ppi · {activeDoc.colorMode} ({preferences.colorManagement?.workingSpace ?? activeDoc.colorProfile})
             {activeDoc.softProofing ? ' (Proofing)' : ''}
           </span>
@@ -5030,6 +5095,36 @@ export default function App() {
 
       {activeModal?.type === 'performance-monitor' && (
         <PerformanceMonitorModal doc={activeDoc} onClose={() => setActiveModal(null)} />
+      )}
+
+      {tiledExportProgress && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-10 right-4 z-50 bg-[#1b1d23] border border-[#323640] rounded-lg shadow-2xl p-3.5 w-80 text-[12px] text-[#e5e7eb] space-y-2"
+        >
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-white">Tiled Strip Export</span>
+            <span className="font-mono text-sky-300">{tiledExportProgress.pct}%</span>
+          </div>
+          <div className="text-[11px] text-[#9ca3af] truncate">{tiledExportProgress.label}</div>
+          <div className="h-2 w-full rounded bg-[#252830] overflow-hidden">
+            <svg className="w-full h-full block" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true">
+              <rect x="0" y="0" width={Math.max(2, Math.min(100, tiledExportProgress.pct))} height="8" fill="#3b82f6" />
+            </svg>
+          </div>
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={() => {
+                tiledExportCancelRef.current = true;
+              }}
+              className="px-2.5 py-1 rounded bg-[#2c303a] hover:bg-[#3a3f4c] text-[11px] text-white cursor-pointer"
+            >
+              Cancel Export
+            </button>
+          </div>
+        </div>
       )}
 
       {activeModal?.type === 'cloud-storage' && (

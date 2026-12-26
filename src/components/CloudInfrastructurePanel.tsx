@@ -222,8 +222,8 @@ export const CloudInfrastructurePanel: React.FC<CloudInfrastructurePanelProps> =
               <Cpu className="w-3.5 h-3.5 text-[#a78bfa]" />
               <span>Cloud GPU / Compute</span>
             </span>
-            <span className={gpuAvailable ? 'text-blue-400 font-medium' : 'text-amber-300 font-medium'}>
-              {gpuAvailable ? 'Configured' : 'Unavailable (Free Tier)'}
+            <span className={`whitespace-nowrap shrink-0 ${gpuAvailable ? 'text-blue-400 font-medium' : 'text-amber-300 font-medium'}`}>
+              {gpuAvailable ? 'Configured' : 'Unavailable (Free)'}
             </span>
           </div>
           <div className="text-[10.5px] text-[#e5e7eb]">
@@ -235,6 +235,55 @@ export const CloudInfrastructurePanel: React.FC<CloudInfrastructurePanelProps> =
             {hw.cpuCores} threads · {hw.deviceMemoryGb ? `~${hw.deviceMemoryGb} GB RAM` : 'RAM N/A'} · CPU fallback active
           </div>
         </div>
+      </div>
+
+      {/* Honest Free-Tier Targets vs Actual Capacity */}
+      <div className="p-2.5 rounded bg-[#14161a] border border-[#2b2e38] space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-medium text-[#e5e7eb]">Free-Tier Targets vs Actual Connected Capacity</span>
+          <span className="text-[10px] font-mono text-emerald-400">
+            {status ? `Load ${status.queue.loadAvg1m} · RSS ${status.queue.memoryRssMb} MB` : 'Checking...'}
+          </span>
+        </div>
+        <div className="grid grid-cols-3 gap-1.5 text-[10.5px] text-[#9ca3af] border-b border-[#22252c] pb-1 font-medium">
+          <span>Resource</span>
+          <span>Target (Free)</span>
+          <span>Actual Connected</span>
+        </div>
+        <div className="space-y-1.5 text-[10.5px]">
+          <div className="grid grid-cols-3 gap-1.5 items-start">
+            <span className="text-[#e5e7eb]">Server RAM</span>
+            <span className="font-mono text-[#9ca3af]">
+              {infra?.freeTierTargets ? `${infra.freeTierTargets.serverRam.targetMinGb}–${infra.freeTierTargets.serverRam.targetPreferredGb}+ GB` : '16–32+ GB'}
+            </span>
+            <span className={`font-mono ${infra?.freeTierTargets?.serverRam.meetsTarget ? 'text-emerald-400' : 'text-amber-300'}`}>
+              {status ? `${(status.queue.totalMemMb / 1024).toFixed(1)} GB OS (${status.queue.freeMemMb} MB free)` : '—'}
+            </span>
+          </div>
+          <div className="grid grid-cols-3 gap-1.5 items-start">
+            <span className="text-[#e5e7eb]">SSD Storage</span>
+            <span className="font-mono text-[#9ca3af]">
+              {infra?.freeTierTargets ? `~${infra.freeTierTargets.storage.targetTb} TB SSD` : '~5 TB SSD'}
+            </span>
+            <span className="font-mono text-amber-300">
+              {status ? `${status.storage.usedMb} / ${status.storage.quotaMb} MB cap` : '—'}
+            </span>
+          </div>
+          <div className="grid grid-cols-3 gap-1.5 items-start">
+            <span className="text-[#e5e7eb]">Cloud GPU</span>
+            <span className="font-mono text-[#9ca3af]">Free GPU</span>
+            <span className={`font-mono ${gpuAvailable ? 'text-blue-400' : 'text-amber-300'}`}>
+              {gpuAvailable ? 'External URL' : 'Unavailable (Local GPU/CPU)'}
+            </span>
+          </div>
+        </div>
+        {infra?.freeTierTargets && (
+          <div className="text-[10px] text-[#9ca3af] pt-1 border-t border-[#22252c] leading-snug space-y-0.5">
+            <div>• {infra.freeTierTargets.serverRam.note}</div>
+            <div>• {infra.freeTierTargets.storage.note}</div>
+            <div>• Unavailable without paid plans: dedicated 16–32 GB VM, 5 TB SSD, cloud GPU, managed Redis/Postgres.</div>
+          </div>
+        )}
       </div>
 
       {/* Free-Tier Storage Quota Protection */}

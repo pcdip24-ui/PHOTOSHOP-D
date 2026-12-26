@@ -8,6 +8,7 @@ import {
 } from '../engine/performanceEngine';
 import { cloudSyncClient, CloudServerStatusSnapshot } from '../engine/cloudSyncClient';
 import { tileTelemetry, TileTelemetry } from '../engine/tileRenderer';
+import { pyramidTileCache, TileCacheStats } from '../engine/largeFormatEngine';
 import { createRectSelection, featherSelection } from '../engine/selection';
 import { createPixelBuffer } from '../engine/compositor';
 
@@ -26,6 +27,7 @@ interface BenchmarkResult {
 export const PerformanceMonitorModal: React.FC<PerformanceMonitorModalProps> = ({ doc, onClose }) => {
   const [snap, setSnap] = useState<PerformanceSnapshot>(() => perfMetrics.getSnapshot(doc));
   const [tileSnap, setTileSnap] = useState<TileTelemetry>(() => tileTelemetry.getSnapshot());
+  const [cacheSnap, setCacheSnap] = useState<TileCacheStats>(() => pyramidTileCache.getStats());
   const [cloudStatus, setCloudStatus] = useState<CloudServerStatusSnapshot | null>(null);
   const [connInfo, setConnInfo] = useState(() => cloudSyncClient.getConnectionInfo());
   const [freedMsg, setFreedMsg] = useState<string | null>(null);
@@ -35,6 +37,7 @@ export const PerformanceMonitorModal: React.FC<PerformanceMonitorModalProps> = (
   const refresh = useCallback(() => {
     setSnap(perfMetrics.getSnapshot(doc));
     setTileSnap(tileTelemetry.getSnapshot());
+    setCacheSnap(pyramidTileCache.getStats());
     setConnInfo(cloudSyncClient.getConnectionInfo());
     void cloudSyncClient.fetchServerStatus().then(setCloudStatus);
   }, [doc]);
@@ -44,6 +47,7 @@ export const PerformanceMonitorModal: React.FC<PerformanceMonitorModalProps> = (
     const timer = window.setInterval(() => {
       setSnap(perfMetrics.getSnapshot(doc));
       setTileSnap(tileTelemetry.getSnapshot());
+      setCacheSnap(pyramidTileCache.getStats());
       setConnInfo(cloudSyncClient.getConnectionInfo());
     }, 1000);
     const serverTimer = window.setInterval(() => {
@@ -57,7 +61,8 @@ export const PerformanceMonitorModal: React.FC<PerformanceMonitorModalProps> = (
 
   const handleReleaseMemory = () => {
     const { freedBytes } = perfMetrics.releaseUnusedMemory();
-    setFreedMsg(`Released ${formatBytesCompact(freedBytes)} of cached buffers & idle workers.`);
+    const tileFreed = pyramidTileCache.clear();
+    setFreedMsg(`Released ${formatBytesCompact(freedBytes + tileFreed)} of cached layers, tiles & idle workers.`);
     refresh();
   };
 
@@ -234,6 +239,12 @@ export const PerformanceMonitorModal: React.FC<PerformanceMonitorModalProps> = (
               <div className="flex justify-between text-[11px]">
                 <span className="text-[#9ca3af]">Partial / Full Blits</span>
                 <span className="font-mono text-white">{tileSnap.partialBlitCount} / {tileSnap.fullBlitCount}</span>
+              </div>
+              <div className="flex justify-between text-[11px]">
+                <span className="text-[#9ca3af]">Pyramid / LRU Tiles</span>
+                <span className="font-mono text-sky-300">
+                  L{cacheSnap.activeLevel} · {cacheSnap.cachedTiles} cached ({formatBytesCompact(cacheSnap.cachedBytes)} / {formatBytesCompact(cacheSnap.budgetBytes)}) · {cacheSnap.hitRatePct}% hit
+                </span>
               </div>
               <div className="flex justify-between text-[11px]">
                 <span className="text-[#9ca3af]">OOM Guards / Workers</span>

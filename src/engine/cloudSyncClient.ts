@@ -142,6 +142,30 @@ export interface CloudServerStatusSnapshot {
       storageWarningActive: boolean;
       storageHardStopActive: boolean;
     };
+    freeTierTargets?: {
+      serverRam: {
+        targetMinGb: number;
+        targetPreferredGb: number;
+        actualTotalMb: number;
+        actualFreeMb: number;
+        actualProcessRssMb: number;
+        meetsTarget: boolean;
+        note: string;
+      };
+      storage: {
+        targetTb: number;
+        actualQuotaMb: number;
+        actualUsedMb: number;
+        firestoreFreeTierNote: string;
+        meetsTarget: boolean;
+        note: string;
+      };
+      gpu: {
+        target: string;
+        available: boolean;
+        note: string;
+      };
+    };
     storageNamespaces: string[];
     ownerNamespacePaths: Record<string, string>;
   };

@@ -24,6 +24,7 @@ import {
   markPixelBufferDirty,
   prepareLayerDragCanvases,
   prepareMultiLayerDragCanvases,
+  renderDocumentRegionToCanvas,
   renderDocumentToCanvas,
   renderLayerThumbnail,
   solveLayerPositionForVisualCenter,
@@ -78,9 +79,20 @@ import { getCustomShapeById } from '../engine/customShapes';
 import { getShapeBaseLabel, nextNumberedLayerName } from '../engine/layerNaming';
 import {
   computeAdaptivePreviewScale,
+  getProfileBudget,
   perfMetrics,
   resolveEffectiveProfile,
+  resolveEffectiveRamTier,
 } from '../engine/performanceEngine';
+import {
+  computePyramidLevel,
+  computeVisibleWorldRect,
+  getVisibleTilesForViewport,
+  MAX_ZOOM,
+  MIN_ZOOM,
+  pyramidTileCache,
+  selectOptimalTileSize,
+} from '../engine/largeFormatEngine';
 import { ToolOptionsState } from './ToolOptionsBar';
 
 const ContextLayerThumbnail: React.FC<{ layer: Layer; docWidth: number; docHeight: number }> = ({
@@ -339,6 +351,9 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
   const beforeCanvasRef = useRef<HTMLCanvasElement>(null);
   const splitCanvasRef = useRef<HTMLCanvasElement>(null);
   const selectionCanvasRef = useRef<HTMLCanvasElement>(null);
+  const tileOverlayCanvasRef = useRef<HTMLCanvasElement>(null);
+  const tileRenderRafRef = useRef<number | null>(null);
+  const tileLayerVersionRef = useRef<number>(1);
   const brushCursorGroupRef = useRef<SVGGElement>(null);
 
   const [isDragging, setIsDragging] = useState(false);
@@ -1044,6 +1059,8 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
           : 'high';
     const tRender0 = performance.now();
     const previewScale = computeAdaptivePreviewScale(renderDoc.width, renderDoc.height, preferences);
+    const budget = getProfileBudget(resolveEffectiveProfile(preferences), preferences);
+    pyramidTileCache.setBudgetMb(budget.tileCacheBudgetMb);
     const useGpuColorMode = preferences.performance.gpuAcceleration !== false;
     tileTelemetry.configure(
       renderDoc.width,
@@ -1064,6 +1081,8 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       canvas.height,
       canvas.width / Math.max(1, renderDoc.width)
     );
+    tileLayerVersionRef.current++;
+    pyramidTileCache.invalidateDocument(renderDoc.id);
     compositeGenRef.current++;
     onCompositeReadyRef.current?.(canvas);
 
@@ -1078,6 +1097,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       renderDocumentToCanvas(beforeDoc, beforeCanvasRef.current, {
         imageSmoothingEnabled: smoothingEnabled,
         imageSmoothingQuality: smoothingQuality,
+        previewScale,
       });
     }
 
@@ -1086,6 +1106,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
         skipColorMode: true,
         imageSmoothingEnabled: smoothingEnabled,
         imageSmoothingQuality: smoothingQuality,
+        previewScale,
       });
     }
   }, [
@@ -1100,7 +1121,175 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     inlineTextEdit?.layerId,
     preferences.performance.previewQuality,
     preferences.performance.performanceMode,
+    preferences.performance.tileSize,
+    preferences.performance.tileCacheBudgetMb,
+    preferences.performance.lowMemoryMode,
     preferences.tools.interpolation,
+  ]);
+
+  // Progressive Multi-Resolution Pyramid Tile Sharpening for large-format docs (> 4096px)
+  // Renders ONLY visible viewport tiles into a small viewport-sized overlay canvas.
+  useEffect(() => {
+    const overlay = tileOverlayCanvasRef.current;
+    const container = containerRef.current;
+    if (!overlay || !container) return;
+
+    if (tileRenderRafRef.current !== null) {
+      cancelAnimationFrame(tileRenderRafRef.current);
+      tileRenderRafRef.current = null;
+    }
+
+    const clearOverlay = () => {
+      const ctx = overlay.getContext('2d');
+      if (ctx && overlay.width > 0 && overlay.height > 0) {
+        ctx.clearRect(0, 0, overlay.width, overlay.height);
+      }
+    };
+
+    const isLargeFormat = Math.max(doc.width, doc.height) > 4096;
+    const bgTilesEnabled = preferences.performance.backgroundTileRendering !== false;
+    const previewScale = computeAdaptivePreviewScale(doc.width, doc.height, preferences);
+    const needsSharpTiles =
+      isLargeFormat &&
+      bgTilesEnabled &&
+      !isDragging &&
+      doc.rotation === 0 &&
+      doc.zoom > previewScale * 1.15;
+
+    if (!needsSharpTiles) {
+      pyramidTileCache.setViewportMeta(
+        computePyramidLevel(doc.zoom, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1),
+        0,
+        selectOptimalTileSize(resolveEffectiveRamTier(preferences), preferences.performance.tileSize ?? 'auto', doc.width, doc.height)
+      );
+      clearOverlay();
+      return;
+    }
+
+    let cancelled = false;
+    const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
+    const rect = container.getBoundingClientRect();
+    const vw = Math.max(1, Math.round(rect.width));
+    const vh = Math.max(1, Math.round(rect.height));
+
+    const ramTier = resolveEffectiveRamTier(preferences);
+    const tileSize = selectOptimalTileSize(ramTier, preferences.performance.tileSize ?? 'auto', doc.width, doc.height);
+    const level = computePyramidLevel(doc.zoom, dpr);
+    const tileScale = 1 / Math.pow(2, level);
+    const visWorld = computeVisibleWorldRect(doc.width, doc.height, vw, vh, doc.zoom, doc.panX, doc.panY);
+    const tiles = getVisibleTilesForViewport(doc.id, doc.width, doc.height, level, tileSize, visWorld, 0);
+    pyramidTileCache.setViewportMeta(level, tiles.length, tileSize);
+
+    if (tiles.length === 0 || visWorld.width <= 0 || visWorld.height <= 0) {
+      clearOverlay();
+      return;
+    }
+
+    const overlayW = Math.max(1, Math.min(4096, Math.round(visWorld.width * doc.zoom * dpr)));
+    const overlayH = Math.max(1, Math.min(4096, Math.round(visWorld.height * doc.zoom * dpr)));
+    if (overlay.width !== overlayW) overlay.width = overlayW;
+    if (overlay.height !== overlayH) overlay.height = overlayH;
+    overlay.style.left = `${visWorld.x}px`;
+    overlay.style.top = `${visWorld.y}px`;
+    overlay.style.width = `${visWorld.width}px`;
+    overlay.style.height = `${visWorld.height}px`;
+
+    const ctx = overlay.getContext('2d');
+    if (!ctx) return;
+
+    const scaleX = overlayW / Math.max(1, visWorld.width);
+    const scaleY = overlayH / Math.max(1, visWorld.height);
+    const drawTileToOverlay = (tileCanvas: HTMLCanvasElement, worldX: number, worldY: number, worldW: number, worldH: number) => {
+      const sx = (worldX - visWorld.x) * scaleX;
+      const sy = (worldY - visWorld.y) * scaleY;
+      const sw = worldW * scaleX;
+      const sh = worldH * scaleY;
+      ctx.drawImage(tileCanvas, sx, sy, sw + 0.5, sh + 0.5);
+    };
+
+    const version = tileLayerVersionRef.current;
+    const pending: typeof tiles = [];
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, overlayW, overlayH);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'medium';
+
+    for (const t of tiles) {
+      const cached = pyramidTileCache.get(t.key, version);
+      if (cached && cached.width > 0) {
+        drawTileToOverlay(cached, t.worldX, t.worldY, t.worldW, t.worldH);
+      } else {
+        pending.push(t);
+      }
+    }
+
+    const renderNextBatch = () => {
+      if (cancelled || pending.length === 0) return;
+      const tStart = performance.now();
+      let rendered = 0;
+      while (pending.length > 0 && rendered < 2 && performance.now() - tStart < 10) {
+        const t = pending.shift()!;
+        const tileCanvas = document.createElement('canvas');
+        renderDocumentRegionToCanvas(
+          doc,
+          tileCanvas,
+          { x: t.worldX, y: t.worldY, width: t.worldW, height: t.worldH },
+          tileScale,
+          { imageSmoothingQuality: 'high' }
+        );
+        pyramidTileCache.set({
+          key: t.key,
+          docId: doc.id,
+          level: t.level,
+          worldX: t.worldX,
+          worldY: t.worldY,
+          worldW: t.worldW,
+          worldH: t.worldH,
+          bytes: tileCanvas.width * tileCanvas.height * 4,
+          version,
+          payload: tileCanvas,
+        });
+        if (!cancelled) {
+          drawTileToOverlay(tileCanvas, t.worldX, t.worldY, t.worldW, t.worldH);
+        }
+        rendered++;
+      }
+      if (!cancelled && pending.length > 0) {
+        tileRenderRafRef.current = requestAnimationFrame(renderNextBatch);
+      } else {
+        tileRenderRafRef.current = null;
+      }
+    };
+
+    if (pending.length > 0) {
+      tileRenderRafRef.current = requestAnimationFrame(renderNextBatch);
+    }
+
+    return () => {
+      cancelled = true;
+      if (tileRenderRafRef.current !== null) {
+        cancelAnimationFrame(tileRenderRafRef.current);
+        tileRenderRafRef.current = null;
+      }
+    };
+  }, [
+    doc.id,
+    doc.width,
+    doc.height,
+    doc.layers,
+    doc.zoom,
+    doc.panX,
+    doc.panY,
+    doc.rotation,
+    doc.colorMode,
+    doc.softProofing,
+    isDragging,
+    preferences.performance.backgroundTileRendering,
+    preferences.performance.tileSize,
+    preferences.performance.tileCacheBudgetMb,
+    preferences.performance.performanceMode,
+    preferences.performance.lowMemoryMode,
   ]);
 
   const rectSelectionBounds = React.useMemo(() => {
@@ -1119,11 +1308,16 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       if (selCanvas.height !== 0) selCanvas.height = 0;
       return;
     }
-    if (selCanvas.width !== doc.width) selCanvas.width = doc.width;
-    if (selCanvas.height !== doc.height) selCanvas.height = doc.height;
+    const selMaxDim = 4096;
+    const selScale = Math.max(doc.width, doc.height) > selMaxDim ? selMaxDim / Math.max(doc.width, doc.height) : 1;
+    const selW = Math.max(1, Math.round(doc.width * selScale));
+    const selH = Math.max(1, Math.round(doc.height * selScale));
+    if (selCanvas.width !== selW) selCanvas.width = selW;
+    if (selCanvas.height !== selH) selCanvas.height = selH;
     const ctx = selCanvas.getContext('2d');
     if (!ctx) return;
-    ctx.clearRect(0, 0, doc.width, doc.height);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, selW, selH);
     const { width, height, data, bounds } = doc.selection;
     const x0 = Math.max(0, Math.floor(bounds.x) - 1);
     const y0 = Math.max(0, Math.floor(bounds.y) - 1);
@@ -1271,7 +1465,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
           let nextPanY = cur.panY;
 
           if (totalFactor !== 1) {
-            nextZoom = Math.max(0.1, Math.min(32, cur.zoom * totalFactor));
+            nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, cur.zoom * totalFactor));
             if (clientPt && cur.zoom !== 0 && nextZoom !== cur.zoom) {
               const dx = clientPt.x - cx;
               const dy = clientPt.y - cy;
@@ -3035,7 +3229,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     if (mode.kind === 'scrub-zoom') {
       const dx = e.clientX - startPtRef.current.x;
       if (Math.abs(dx) > 4) mode.moved = true;
-      const nextZ = Number(Math.max(0.1, Math.min(32, mode.initZoom * Math.pow(1.005, dx))).toFixed(3));
+      const nextZ = Number(Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, mode.initZoom * Math.pow(1.005, dx))).toFixed(4));
       viewportDragResultRef.current = { zoom: nextZ };
       scheduleDragFlush(() => {
         if (viewportWrapRef.current) {
@@ -3793,7 +3987,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       viewportDragResultRef.current = null;
       if (!mode.moved) {
         const factor = e?.altKey ? 0.8 : 1.25;
-        onUpdateDocument((d) => ({ ...d, zoom: Math.max(0.1, Math.min(32, Number((d.zoom * factor).toFixed(3)))) }));
+        onUpdateDocument((d) => ({ ...d, zoom: Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number((d.zoom * factor).toFixed(4)))) }));
       } else if (vp) {
         onUpdateDocument((d) => ({ ...d, ...vp }));
       }
@@ -4230,7 +4424,10 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
   const formatRulerTick = (px: number, docSpan: number): string => {
     const unit = preferences.guidesAndGrids.units;
     if (unit === '%') return `${Math.round((px / Math.max(1, docSpan)) * 100)}%`;
-    return String(fromPixels(px, unit, doc.dpi));
+    const val = fromPixels(px, unit, doc.dpi);
+    if (unit === 'ft') return `${Number(val.toFixed(1))}ft`;
+    if (unit === 'in' || unit === 'cm') return `${Number(val.toFixed(1))}`;
+    return val >= 1000 ? `${Math.round(val).toLocaleString()}` : String(val);
   };
 
   const transparencyStyle: React.CSSProperties = useMemo(() => {
@@ -4390,8 +4587,18 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
             contain: 'layout style',
           }}
         >
-          {/* Main Composited Canvas */}
-          <canvas ref={canvasRef} width={doc.width} height={doc.height} className="block w-full h-full" />
+          {/* Main Composited Canvas (sized dynamically to safe adaptive preview scale — never 86,400px on mount!) */}
+          <canvas ref={canvasRef} width={1} height={1} className="block w-full h-full" />
+
+          {/* Progressive Multi-Resolution Pyramid Tile Overlay (viewport-sized, crisp above base canvas & below guides/handles) */}
+          <canvas
+            ref={tileOverlayCanvasRef}
+            width={0}
+            height={0}
+            data-pyramid-tile-overlay="true"
+            className="absolute pointer-events-none"
+            style={{ zIndex: 2, left: 0, top: 0, width: 0, height: 0 }}
+          />
 
           {/* Before / After Comparison Wipe */}
           {beforeAfter && (
@@ -4399,7 +4606,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
               className="absolute inset-0 overflow-hidden pointer-events-none border-r-2 border-[#3b82f6]"
               style={{ width: `${wipePct}%` }}
             >
-              <canvas ref={beforeCanvasRef} width={doc.width} height={doc.height} className="block" style={{ width: doc.width, height: doc.height }} />
+              <canvas ref={beforeCanvasRef} width={1} height={1} className="block" style={{ width: doc.width, height: doc.height }} />
               <span className="absolute top-2 left-2 bg-black/70 text-white text-[10px] px-1.5 py-0.5 rounded font-mono">
                 BEFORE
               </span>
@@ -4414,8 +4621,8 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
             >
               <canvas
                 ref={splitCanvasRef}
-                width={doc.width}
-                height={doc.height}
+                width={1}
+                height={1}
                 className="block absolute right-0 top-0"
                 style={{ width: doc.width, height: doc.height }}
               />
@@ -4454,7 +4661,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
 
           {/* Guides Overlay + Drag-from-Ruler Live Guide Preview (Photoshop-crisp screen-space thickness & contrast halo) */}
           {(preferences.guidesAndGrids.showGuides || rulerDragGuide) && (() => {
-            const invZoom = 1 / Math.max(0.05, doc.zoom);
+            const invZoom = 1 / Math.max(MIN_ZOOM, doc.zoom);
             const guideColor = preferences.guidesAndGrids.guideColor || '#00ffff';
             const steadyThickness = Math.max(1, Math.round(1.5 * invZoom * 100) / 100);
             const activeThickness = Math.max(1.5, Math.round(2 * invZoom * 100) / 100);

@@ -27,6 +27,11 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
     scratchDiskLabel: 'Browser IndexedDB / Local Cache',
     previewQuality: 'high',
     performanceMode: 'auto',
+    tileSize: 'auto',
+    tileCacheBudgetMb: 192,
+    lowMemoryMode: false,
+    backgroundTileRendering: true,
+    largeDocWarningMp: 24,
   },
   tools: {
     cursorStyle: 'brush-circle',

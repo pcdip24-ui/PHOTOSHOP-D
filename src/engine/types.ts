@@ -666,7 +666,12 @@ export interface AppPreferences {
     historyStates: number;
     scratchDiskLabel: string;
     previewQuality: 'draft' | 'balanced' | 'high';
-    performanceMode?: 'auto' | 'low-end' | 'balanced' | 'high-quality';
+    performanceMode?: 'auto' | 'low-end' | 'balanced' | 'high-quality' | '2gb' | '4gb' | '6gb' | '8gb' | '12gb' | '16gb';
+    tileSize?: 'auto' | 256 | 512 | 1024;
+    tileCacheBudgetMb?: number;
+    lowMemoryMode?: boolean;
+    backgroundTileRendering?: boolean;
+    largeDocWarningMp?: number;
   };
   tools: {
     cursorStyle: 'precise' | 'brush-circle' | 'crosshair';
@@ -682,7 +687,7 @@ export interface AppPreferences {
   };
   guidesAndGrids: {
     showRulers: boolean;
-    units: 'px' | 'in' | 'cm' | '%';
+    units: 'px' | 'in' | 'cm' | 'ft' | '%';
     gridSpacing: number;
     gridSubdivisions: number;
     guideColor: string;

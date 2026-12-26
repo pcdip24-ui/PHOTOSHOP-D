@@ -50,11 +50,19 @@ import {
 import {
   clonePixelBuffer,
   defaultTransform,
+  getLayerBounds,
   rasterizeLayerToBuffer,
   renderDocumentToCanvas,
   renderLayerThumbnail,
   renderMaskThumbnail,
 } from '../engine/compositor';
+import {
+  computeFitSelectionViewport,
+  computeFitZoomForViewport,
+  MAX_ZOOM,
+  MIN_ZOOM,
+} from '../engine/largeFormatEngine';
+import { formatZoomPct } from '../engine/units';
 import { rasterizeVectorMaskToAlpha } from '../engine/cropAndVector';
 import { computeSelectionBounds } from '../engine/selection';
 import { TEXT_WARP_STYLES } from '../engine/textWarp';
@@ -442,11 +450,16 @@ const RightPanelDockInner: React.FC<RightPanelDockProps> = ({
     const oy = (nav.height - dh) / 2;
     ctx.drawImage(compositeCanvasRef.current, ox, oy, dw, dh);
 
-    // Draw Photoshop red viewport rectangle
-    const viewW = Math.min(dw, dw / Math.max(0.2, doc.zoom));
-    const viewH = Math.min(dh, dh / Math.max(0.2, doc.zoom));
-    const cx = ox + dw / 2 - (doc.panX / Math.max(0.1, doc.zoom)) * scale;
-    const cy = oy + dh / 2 - (doc.panY / Math.max(0.1, doc.zoom)) * scale;
+    // Draw Photoshop red viewport rectangle (accurate even at 0.5% zoom on 100-ft banners!)
+    const approxAvailW = typeof window !== 'undefined' ? Math.max(240, window.innerWidth - 420) : 960;
+    const approxAvailH = typeof window !== 'undefined' ? Math.max(200, window.innerHeight - 170) : 680;
+    const safeZoom = Math.max(MIN_ZOOM, doc.zoom);
+    const viewWorldW = approxAvailW / safeZoom;
+    const viewWorldH = approxAvailH / safeZoom;
+    const viewW = Math.max(6, Math.min(dw, viewWorldW * scale));
+    const viewH = Math.max(6, Math.min(dh, viewWorldH * scale));
+    const cx = ox + dw / 2 - (doc.panX / safeZoom) * scale;
+    const cy = oy + dh / 2 - (doc.panY / safeZoom) * scale;
     ctx.strokeStyle = '#ef4444';
     ctx.lineWidth = 1.5;
     ctx.strokeRect(
@@ -842,55 +855,153 @@ const RightPanelDockInner: React.FC<RightPanelDockProps> = ({
 
   const renderPanelContent = (id: PanelId) => {
     switch (id) {
-      case 'navigator':
+      case 'navigator': {
+        const availW = typeof window !== 'undefined' ? Math.max(240, window.innerWidth - 420) : 960;
+        const availH = typeof window !== 'undefined' ? Math.max(200, window.innerHeight - 170) : 680;
+        const panFromNavEvent = (el: HTMLDivElement, clientX: number, clientY: number) => {
+          const rect = el.getBoundingClientRect();
+          const scale = Math.min(rect.width / Math.max(1, doc.width), rect.height / Math.max(1, doc.height));
+          const dw = doc.width * scale;
+          const dh = doc.height * scale;
+          const ox = (rect.width - dw) / 2;
+          const oy = (rect.height - dh) / 2;
+          const nx = Math.max(-0.5, Math.min(0.5, (clientX - rect.left - ox) / Math.max(1, dw) - 0.5));
+          const ny = Math.max(-0.5, Math.min(0.5, (clientY - rect.top - oy) / Math.max(1, dh) - 0.5));
+          onUpdateDoc((d) => ({
+            ...d,
+            panX: -nx * d.width * d.zoom,
+            panY: -ny * d.height * d.zoom,
+          }));
+        };
+        // Smooth logarithmic slider mapping: 0..1000 -> MIN_ZOOM (0.5%) .. MAX_ZOOM (3200%)
+        const sliderVal = Math.round(
+          ((Math.log(Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, doc.zoom))) - Math.log(MIN_ZOOM)) /
+            (Math.log(MAX_ZOOM) - Math.log(MIN_ZOOM))) *
+            1000
+        );
         return (
           <div className="p-2.5 space-y-2">
             <div
               onPointerDown={(e) => {
-                const rect = e.currentTarget.getBoundingClientRect();
-                const nx = (e.clientX - rect.left) / rect.width - 0.5;
-                const ny = (e.clientY - rect.top) / rect.height - 0.5;
-                onUpdateDoc((d) => ({
-                  ...d,
-                  panX: -nx * d.width * d.zoom * 0.8,
-                  panY: -ny * d.height * d.zoom * 0.8,
-                }));
+                const target = e.currentTarget;
+                target.setPointerCapture(e.pointerId);
+                panFromNavEvent(target, e.clientX, e.clientY);
               }}
-              title="Click to jump viewport"
-              className="bg-[#141518] border border-[#2c303a] rounded flex items-center justify-center p-1 cursor-pointer"
+              onPointerMove={(e) => {
+                if (e.buttons !== 1) return;
+                const target = e.currentTarget;
+                schedulePanelRaf(() => panFromNavEvent(target, e.clientX, e.clientY));
+              }}
+              title="Click or drag to pan viewport across document"
+              className="bg-[#141518] border border-[#2c303a] rounded flex items-center justify-center p-1 cursor-grab active:cursor-grabbing"
             >
-              <canvas ref={navCanvasRef} width={220} height={106} className="max-w-full" />
+              <canvas ref={navCanvasRef} width={220} height={106} className="max-w-full pointer-events-none" />
             </div>
             <div className="flex items-center gap-1.5 text-[11px]">
               <button
                 type="button"
-                onClick={() => onUpdateDoc((d) => ({ ...d, zoom: Math.max(0.1, d.zoom * 0.85) }))}
+                aria-label="Zoom Out"
+                onClick={() => onUpdateDoc((d) => ({ ...d, zoom: Math.max(MIN_ZOOM, d.zoom * 0.8) }))}
                 className="p-1 rounded hover:bg-[#272a33] text-[#9ca3af] hover:text-white"
               >
                 <ZoomOut className="w-3 h-3" />
               </button>
               <input
                 type="range"
-                min={10}
-                max={1600}
-                value={Math.min(1600, Math.round(doc.zoom * 100))}
+                aria-label="Zoom Slider"
+                min={0}
+                max={1000}
+                value={Math.max(0, Math.min(1000, sliderVal))}
                 onChange={(e) => {
-                  const z = Number(e.target.value) / 100;
+                  const t = Number(e.target.value) / 1000;
+                  const z = Number((MIN_ZOOM * Math.pow(MAX_ZOOM / MIN_ZOOM, t)).toFixed(4));
                   schedulePanelRaf(() => onUpdateDoc((d) => ({ ...d, zoom: z })));
                 }}
                 className="flex-1 accent-[#3b82f6]"
               />
               <button
                 type="button"
-                onClick={() => onUpdateDoc((d) => ({ ...d, zoom: Math.min(32, d.zoom * 1.15) }))}
+                aria-label="Zoom In"
+                onClick={() => onUpdateDoc((d) => ({ ...d, zoom: Math.min(MAX_ZOOM, d.zoom * 1.25) }))}
                 className="p-1 rounded hover:bg-[#272a33] text-[#9ca3af] hover:text-white"
               >
                 <ZoomIn className="w-3 h-3" />
               </button>
-              <span className="font-mono tabular-nums text-[#9ca3af] w-12 text-right">{Math.round(doc.zoom * 100)}%</span>
+              <span className="font-mono tabular-nums text-[#9ca3af] w-13 text-right">{formatZoomPct(doc.zoom)}</span>
+            </div>
+            <div className="grid grid-cols-5 gap-1 text-[9.5px]">
+              <button
+                type="button"
+                title="Fit Entire Document to Screen (Ctrl+0)"
+                onClick={() =>
+                  onUpdateDoc((d) => ({
+                    ...d,
+                    zoom: computeFitZoomForViewport(d.width, d.height, availW, availH, 'contain'),
+                    panX: 0,
+                    panY: 0,
+                    rotation: 0,
+                  }))
+                }
+                className="py-1 rounded bg-[#1d2028] hover:bg-[#2a2f3a] border border-[#2d323e] text-[#cbd5e1] hover:text-white"
+              >
+                Fit
+              </button>
+              <button
+                type="button"
+                title="Fit Document Width"
+                onClick={() =>
+                  onUpdateDoc((d) => ({
+                    ...d,
+                    zoom: computeFitZoomForViewport(d.width, d.height, availW, availH, 'width'),
+                    panX: 0,
+                    panY: 0,
+                  }))
+                }
+                className="py-1 rounded bg-[#1d2028] hover:bg-[#2a2f3a] border border-[#2d323e] text-[#cbd5e1] hover:text-white"
+              >
+                Fit W
+              </button>
+              <button
+                type="button"
+                title="Fit Document Height"
+                onClick={() =>
+                  onUpdateDoc((d) => ({
+                    ...d,
+                    zoom: computeFitZoomForViewport(d.width, d.height, availW, availH, 'height'),
+                    panX: 0,
+                    panY: 0,
+                  }))
+                }
+                className="py-1 rounded bg-[#1d2028] hover:bg-[#2a2f3a] border border-[#2d323e] text-[#cbd5e1] hover:text-white"
+              >
+                Fit H
+              </button>
+              <button
+                type="button"
+                title="Fit Active Selected Layer"
+                onClick={() => {
+                  const active = doc.layers.find((l) => l.id === doc.activeLayerId);
+                  if (!active) return;
+                  const b = getLayerBounds(active, doc.width, doc.height);
+                  const vp = computeFitSelectionViewport(b, doc.width, doc.height, availW, availH);
+                  onUpdateDoc((d) => ({ ...d, ...vp }));
+                }}
+                className="py-1 rounded bg-[#1d2028] hover:bg-[#2a2f3a] border border-[#2d323e] text-[#cbd5e1] hover:text-white"
+              >
+                Sel
+              </button>
+              <button
+                type="button"
+                title="Actual Pixels (100%)"
+                onClick={() => onUpdateDoc((d) => ({ ...d, zoom: 1, panX: 0, panY: 0 }))}
+                className="py-1 rounded bg-[#1d2028] hover:bg-[#2a2f3a] border border-[#2d323e] text-[#cbd5e1] hover:text-white"
+              >
+                100%
+              </button>
             </div>
           </div>
         );
+      }
 
       case 'info':
         return (

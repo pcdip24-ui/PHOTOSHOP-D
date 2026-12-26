@@ -1,6 +1,15 @@
 import type { AppPreferences, DocumentState, Layer, PixelBuffer } from './types';
+import {
+  classifyRamTier,
+  MIN_ZOOM,
+  RAM_TIER_CONFIGS,
+  RamTierId,
+  selectOptimalTileSize,
+  MAX_SAFE_BACKING_CANVAS_DIM,
+} from './largeFormatEngine';
 
 export type PerformanceProfileId = 'low-end' | 'balanced' | 'high-quality';
+export type { RamTierId };
 
 export interface HardwareCapabilities {
   cpuCores: number;
@@ -15,19 +24,23 @@ export interface HardwareCapabilities {
   offscreenCanvasSupported: boolean;
   workerSupported: boolean;
   detectedProfile: PerformanceProfileId;
+  detectedRamTier: RamTierId;
 }
 
 export interface PerformanceProfileBudget {
   id: PerformanceProfileId;
+  ramTier: RamTierId;
   label: string;
   maxMemoryMb: number;
   historyRamBudgetMb: number;
   maxHistoryStates: number;
   maxCachedLayers: number;
   maxCacheBytesMb: number;
+  tileCacheBudgetMb: number;
   maxDecodeDim: number;
+  maxPreviewDim: number;
   previewMaxPixels: number;
-  tileSize: number;
+  tileSize: 256 | 512 | 1024;
   maxConcurrentWorkers: number;
   useGpuAcceleration: boolean;
   autosaveIntervalMs: number;
@@ -201,6 +214,7 @@ export function detectHardwareCapabilities(forceRefresh = false): HardwareCapabi
     webglVersion: gpu.version,
     isSoftwareGpu: gpu.isSoftware,
   });
+  const detectedRamTier = classifyRamTier(deviceMemoryGb, jsHeapLimitMb);
 
   _cachedHardware = {
     cpuCores,
@@ -215,8 +229,22 @@ export function detectHardwareCapabilities(forceRefresh = false): HardwareCapabi
     offscreenCanvasSupported,
     workerSupported,
     detectedProfile,
+    detectedRamTier,
   };
   return _cachedHardware;
+}
+
+export function resolveEffectiveRamTier(prefs?: AppPreferences): RamTierId {
+  const mode = prefs?.performance?.performanceMode ?? 'auto';
+  if (mode === '2gb' || mode === '4gb' || mode === '6gb' || mode === '8gb' || mode === '12gb' || mode === '16gb') {
+    return mode;
+  }
+  if (prefs?.performance?.lowMemoryMode) return '2gb';
+  if (mode === 'low-end') return '4gb';
+  if (mode === 'balanced') return '8gb';
+  if (mode === 'high-quality') return '16gb';
+  if (prefs?.performance?.previewQuality === 'draft') return '4gb';
+  return detectHardwareCapabilities().detectedRamTier;
 }
 
 export function getProfileBudget(
@@ -224,77 +252,55 @@ export function getProfileBudget(
   prefs?: AppPreferences
 ): PerformanceProfileBudget {
   const hw = detectHardwareCapabilities();
+  const ramTier = resolveEffectiveRamTier(prefs);
+  const tierCfg = RAM_TIER_CONFIGS[ramTier];
   const userGpu = prefs?.performance?.gpuAcceleration !== false;
   const userLimitMb = prefs?.performance?.memoryLimitMb;
   const userHistoryMax = prefs?.performance?.historyStates;
+  const userTilePref = prefs?.performance?.tileSize ?? 'auto';
+  const userTileBudgetMb = prefs?.performance?.tileCacheBudgetMb;
+  const maxMemoryMb = userLimitMb ? Math.max(256, Math.min(4096, userLimitMb)) : tierCfg.maxMemoryMb;
+  const effectiveMaxMemoryMb =
+    ramTier === '2gb' || ramTier === '4gb'
+      ? Math.min(tierCfg.maxMemoryMb, maxMemoryMb)
+      : maxMemoryMb;
+  const tileSize = selectOptimalTileSize(ramTier, userTilePref);
+  const tileCacheBudgetMb =
+    typeof userTileBudgetMb === 'number' && Number.isFinite(userTileBudgetMb) && userTileBudgetMb >= 16
+      ? Math.min(1024, Math.round(userTileBudgetMb))
+      : tierCfg.tileCacheBudgetMb;
+  const maxPreviewDim = Math.min(MAX_SAFE_BACKING_CANVAS_DIM, hw.maxTextureSize || MAX_SAFE_BACKING_CANVAS_DIM, tierCfg.maxPreviewDim);
 
-  if (profile === 'low-end') {
-    const baseMem = hw.deviceMemoryGb !== null && hw.deviceMemoryGb <= 2 ? 384 : 640;
-    const maxMemoryMb = userLimitMb ? Math.min(baseMem, Math.max(256, userLimitMb)) : baseMem;
-    return {
-      id: 'low-end',
-      label: 'Low-End PC Mode',
-      maxMemoryMb,
-      historyRamBudgetMb: Math.round(maxMemoryMb * 0.28),
-      maxHistoryStates: Math.min(userHistoryMax ?? 18, 20),
-      maxCachedLayers: 24,
-      maxCacheBytesMb: 96,
-      maxDecodeDim: hw.deviceMemoryGb !== null && hw.deviceMemoryGb <= 2 ? 2048 : 2560,
-      previewMaxPixels: 2_100_000, // ~1600x1300 composite preview for huge banners
-      tileSize: 256,
-      maxConcurrentWorkers: 1,
-      useGpuAcceleration: userGpu && hw.webglVersion > 0 && !hw.isSoftwareGpu,
-      autosaveIntervalMs: 30_000,
-      lightweightEffectsPreview: true,
-    };
-  }
-
-  if (profile === 'high-quality') {
-    const maxMemoryMb = Math.max(1024, Math.min(4096, userLimitMb ?? 2560));
-    return {
-      id: 'high-quality',
-      label: 'High Performance Mode',
-      maxMemoryMb,
-      historyRamBudgetMb: Math.round(maxMemoryMb * 0.35),
-      maxHistoryStates: Math.max(10, Math.min(100, userHistoryMax ?? 40)),
-      maxCachedLayers: 96,
-      maxCacheBytesMb: 384,
-      maxDecodeDim: 4096,
-      previewMaxPixels: 16_000_000,
-      tileSize: 512,
-      maxConcurrentWorkers: Math.max(1, Math.min(4, Math.floor(hw.cpuCores / 2))),
-      useGpuAcceleration: userGpu && hw.webglVersion > 0,
-      autosaveIntervalMs: 20_000,
-      lightweightEffectsPreview: false,
-    };
-  }
-
-  // balanced
-  const maxMemoryMb = Math.max(512, Math.min(2048, userLimitMb ?? 1280));
   return {
-    id: 'balanced',
-    label: 'Balanced Mode',
-    maxMemoryMb,
-    historyRamBudgetMb: Math.round(maxMemoryMb * 0.3),
-    maxHistoryStates: Math.max(10, Math.min(50, userHistoryMax ?? 30)),
-    maxCachedLayers: 48,
-    maxCacheBytesMb: 192,
-    maxDecodeDim: 3200,
-    previewMaxPixels: 6_500_000,
-    tileSize: 384,
-    maxConcurrentWorkers: Math.max(1, Math.min(2, Math.floor(hw.cpuCores / 2))),
-    useGpuAcceleration: userGpu && hw.webglVersion > 0 && !hw.isSoftwareGpu,
-    autosaveIntervalMs: 25_000,
-    lightweightEffectsPreview: false,
+    id: profile,
+    ramTier,
+    label: tierCfg.label,
+    maxMemoryMb: effectiveMaxMemoryMb,
+    historyRamBudgetMb: Math.min(tierCfg.historyRamBudgetMb, Math.round(effectiveMaxMemoryMb * 0.35)),
+    maxHistoryStates: Math.max(8, Math.min(tierCfg.maxHistoryStates, userHistoryMax ?? tierCfg.maxHistoryStates)),
+    maxCachedLayers: tierCfg.maxCachedLayers,
+    maxCacheBytesMb: tierCfg.maxCacheBytesMb,
+    tileCacheBudgetMb,
+    maxDecodeDim: tierCfg.maxDecodeDim,
+    maxPreviewDim,
+    previewMaxPixels: tierCfg.previewMaxPixels,
+    tileSize,
+    maxConcurrentWorkers:
+      ramTier === '2gb' || ramTier === '4gb'
+        ? 1
+        : Math.max(1, Math.min(ramTier === '16gb' ? 4 : 2, Math.floor(hw.cpuCores / 2))),
+    useGpuAcceleration: userGpu && hw.webglVersion > 0 && !(ramTier === '2gb' && hw.isSoftwareGpu),
+    autosaveIntervalMs: (prefs?.fileHandling?.autosaveIntervalSec ? prefs.fileHandling.autosaveIntervalSec * 1000 : tierCfg.autosaveIntervalMs),
+    lightweightEffectsPreview: tierCfg.lightweightEffectsPreview || Boolean(prefs?.performance?.lowMemoryMode),
   };
 }
 
 export function resolveEffectiveProfile(prefs?: AppPreferences): PerformanceProfileId {
   const mode = prefs?.performance?.performanceMode ?? 'auto';
-  if (mode === 'low-end') return 'low-end';
-  if (mode === 'balanced') return 'balanced';
-  if (mode === 'high-quality') return 'high-quality';
-  if (prefs?.performance?.previewQuality === 'draft') return 'low-end';
+  if (mode === 'low-end' || mode === '2gb' || mode === '4gb') return 'low-end';
+  if (mode === 'balanced' || mode === '6gb' || mode === '8gb') return 'balanced';
+  if (mode === 'high-quality' || mode === '12gb' || mode === '16gb') return 'high-quality';
+  if (prefs?.performance?.lowMemoryMode || prefs?.performance?.previewQuality === 'draft') return 'low-end';
   return detectHardwareCapabilities().detectedProfile;
 }
 
@@ -305,10 +311,17 @@ export function computeAdaptivePreviewScale(
 ): number {
   const profile = resolveEffectiveProfile(prefs);
   const budget = getProfileBudget(profile, prefs);
-  const pixels = width * height;
-  if (pixels <= budget.previewMaxPixels) return 1;
-  const rawScale = Math.sqrt(budget.previewMaxPixels / Math.max(1, pixels));
-  return Math.max(0.25, Math.min(1, Number(rawScale.toFixed(3))));
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  const pixels = safeW * safeH;
+  const maxDim = Math.max(safeW, safeH);
+  if (pixels <= budget.previewMaxPixels && maxDim <= budget.maxPreviewDim) return 1;
+  const scaleByPixels = Math.sqrt(budget.previewMaxPixels / pixels);
+  const scaleByDim = budget.maxPreviewDim / maxDim;
+  const rawScale = Math.min(scaleByPixels, scaleByDim);
+  // Allow down to MIN_ZOOM (0.005) so 100-ft banners (86,400 px) stay safely under GPU max texture size!
+  const floored = Math.floor(rawScale * 10000) / 10000;
+  return Math.max(MIN_ZOOM, Math.min(1, floored));
 }
 
 export function estimatePixelBufferBytes(buf?: PixelBuffer | null): number {

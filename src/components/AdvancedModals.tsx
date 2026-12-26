@@ -13,14 +13,24 @@ import { applyAdjustmentToBuffer } from '../engine/adjustments';
 import {
   DIMENSION_UNITS,
   DimensionUnit,
-  MAX_CANVAS_DIMENSION_PX,
-  clampCanvasPixels,
   convertUnitValue,
+  formatPhysicalDimensions,
   toPixels,
 } from '../engine/units';
+import {
+  assessFormatExportFeasibility,
+  LARGE_FORMAT_PRESETS,
+  validateLargeFormatDocument,
+} from '../engine/largeFormatEngine';
 import { DragGripIndicator, useDraggableDialog } from './FloatingWindow';
-import { detectHardwareCapabilities, formatBytesCompact } from '../engine/performanceEngine';
+import {
+  detectHardwareCapabilities,
+  formatBytesCompact,
+  getProfileBudget,
+  resolveEffectiveProfile,
+} from '../engine/performanceEngine';
 import { CloudInfrastructurePanel } from './CloudInfrastructurePanel';
+import { pyramidTileCache } from '../engine/largeFormatEngine';
 
 const COLOR_MODE_PROFILES: Record<ColorMode, string[]> = {
   RGB: ['sRGB IEC61966-2.1', 'Display P3', 'Adobe RGB (1998)'],
@@ -74,9 +84,9 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
 
   const rawPxW = Math.round(toPixels(validWidth, unit, validDpi));
   const rawPxH = Math.round(toPixels(validHeight, unit, validDpi));
-  const finalPxW = clampCanvasPixels(rawPxW);
-  const finalPxH = clampCanvasPixels(rawPxH);
-  const isClamped = rawPxW > MAX_CANVAS_DIMENSION_PX || rawPxH > MAX_CANVAS_DIMENSION_PX;
+  const lfValidation = validateLargeFormatDocument(validWidth, validHeight, unit, validDpi, colorMode);
+  const finalPxW = lfValidation.finalPixelWidth;
+  const finalPxH = lfValidation.finalPixelHeight;
   const hasAllDims = widthInput.trim() !== '' && heightInput.trim() !== '' && dpiInput.trim() !== '' && parsedWidth > 0 && parsedHeight > 0;
 
   const handleUnitChange = (nextUnit: DimensionUnit) => {
@@ -123,9 +133,9 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
 
         {tab === 'custom' ? (
           <div className="p-5 grid grid-cols-1 md:grid-cols-2 gap-5 text-[12px]">
-            <div className="space-y-2">
+            <div className="space-y-2.5 max-h-[430px] overflow-y-auto pr-1">
               <div className="text-[11px] font-semibold text-[#9ca3af]">Paper & Screen Presets</div>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-2 gap-1.5">
                 {[
                   { label: 'HD 1080p', w: 1920, h: 1080, u: 'px' as DimensionUnit, d: 72, mode: 'RGB' as ColorMode },
                   { label: '4K UHD', w: 3840, h: 2160, u: 'px' as DimensionUnit, d: 72, mode: 'RGB' as ColorMode },
@@ -133,12 +143,6 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
                   { label: 'A3 Paper', w: 29.7, h: 42, u: 'cm' as DimensionUnit, d: 300, mode: 'CMYK' as ColorMode },
                   { label: 'US Letter', w: 8.5, h: 11, u: 'in' as DimensionUnit, d: 300, mode: 'CMYK' as ColorMode },
                   { label: 'Photo 4×6 in', w: 4, h: 6, u: 'in' as DimensionUnit, d: 300, mode: 'RGB' as ColorMode },
-                  { label: 'Business Card', w: 3.5, h: 2, u: 'in' as DimensionUnit, d: 300, mode: 'CMYK' as ColorMode },
-                  { label: 'Banner 36×24 in', w: 36, h: 24, u: 'in' as DimensionUnit, d: 100, mode: 'RGB' as ColorMode },
-                  { label: 'Poster 48×36 in', w: 48, h: 36, u: 'in' as DimensionUnit, d: 72, mode: 'CMYK' as ColorMode },
-                  { label: 'Banner 60×40 in', w: 60, h: 40, u: 'in' as DimensionUnit, d: 72, mode: 'CMYK' as ColorMode },
-                  { label: 'Billboard 72×48 in', w: 72, h: 48, u: 'in' as DimensionUnit, d: 72, mode: 'CMYK' as ColorMode },
-                  { label: 'Banner 6×3 ft', w: 6, h: 3, u: 'ft' as DimensionUnit, d: 72, mode: 'CMYK' as ColorMode },
                 ].map((pr) => (
                   <button
                     key={pr.label}
@@ -152,9 +156,34 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
                     }}
                     className="p-2 rounded bg-[#16181c] border border-[#2c303a] hover:border-[#3b82f6] text-left transition-colors"
                   >
-                    <div className="font-medium text-white">{pr.label}</div>
-                    <div className="font-mono text-[10px] text-[#9ca3af] tabular-nums">
+                    <div className="font-medium text-white text-[11.5px]">{pr.label}</div>
+                    <div className="font-mono text-[9.5px] text-[#9ca3af] tabular-nums">
                       {pr.w} × {pr.h} {pr.u} · {pr.d} dpi · {pr.mode}
+                    </div>
+                  </button>
+                ))}
+              </div>
+              <div className="text-[11px] font-semibold text-[#60a5fa] pt-1">
+                Large-Format Print, Banners &amp; Hoardings (up to 100 ft)
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {LARGE_FORMAT_PRESETS.map((pr) => (
+                  <button
+                    key={pr.id}
+                    type="button"
+                    onClick={() => {
+                      setUnit(pr.unit);
+                      setWidthInput(String(pr.width));
+                      setHeightInput(String(pr.height));
+                      setDpiInput(String(pr.dpi));
+                      handleColorModeChange(pr.colorMode);
+                      setName(pr.label);
+                    }}
+                    className="p-2 rounded bg-[#16181c] border border-[#2c303a] hover:border-[#60a5fa] text-left transition-colors"
+                  >
+                    <div className="font-medium text-white text-[11px]">{pr.label}</div>
+                    <div className="font-mono text-[9.5px] text-[#9ca3af] tabular-nums">
+                      {pr.width} × {pr.height} {pr.unit} · {pr.dpi} dpi · {pr.colorMode}
                     </div>
                   </button>
                 ))}
@@ -266,12 +295,14 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
                     className="w-full bg-[#14161a] border border-[#323640] rounded px-2 py-1.5 font-mono tabular-nums"
                   />
                 </label>
-                <div className="bg-[#14161a] border border-[#2c303a] rounded px-2.5 py-1.5 text-[11px] font-mono tabular-nums">
+                <div className="bg-[#14161a] border border-[#2c303a] rounded px-2.5 py-1.5 text-[10.5px] font-mono tabular-nums">
                   <div className="text-[10px] text-[#9ca3af] font-sans">Canvas Output</div>
-                  <div className="text-white">{hasAllDims ? `${finalPxW} × ${finalPxH} px` : '-- × -- px'}</div>
+                  <div className="text-white">{hasAllDims ? `${finalPxW.toLocaleString()} × ${finalPxH.toLocaleString()} px` : '-- × -- px'}</div>
                   {hasAllDims && (
                     <div className="text-[9.5px] text-emerald-400">
-                      Est. {formatBytesCompact(finalPxW * finalPxH * 4)} / layer
+                      {lfValidation.isVirtualCanvas
+                        ? `Virtual BG: 0 B · Preview: ${formatBytesCompact(lfValidation.previewBytes)}`
+                        : `Est. ${formatBytesCompact(lfValidation.naiveFullLayerBytes)} / layer`}
                     </div>
                   )}
                 </div>
@@ -307,9 +338,51 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
                 </label>
               </div>
 
-              {isClamped && (
-                <div className="text-[11px] text-amber-300 bg-amber-950/50 border border-amber-700/60 rounded px-2.5 py-1.5">
-                  Requested {rawPxW} × {rawPxH} px exceeds {MAX_CANVAS_DIMENSION_PX} px max — lower DPI (e.g., 36–72) for large Foot/Print banners or canvas will clamp to {MAX_CANVAS_DIMENSION_PX} px.
+              {hasAllDims && (
+                <div className="bg-[#14161a] border border-[#2c303a] rounded px-2.5 py-2 space-y-1 text-[10.5px]">
+                  <div className="flex justify-between font-mono text-[#cbd5e1]">
+                    <span>Physical:</span>
+                    <span>{lfValidation.widthFt} × {lfValidation.heightFt} ft ({lfValidation.widthIn} × {lfValidation.heightIn} in)</span>
+                  </div>
+                  <div className="flex justify-between font-mono text-[#cbd5e1]">
+                    <span>Resolution / MP:</span>
+                    <span>{lfValidation.dpi} DPI · {lfValidation.megapixels.toLocaleString()} MP</span>
+                  </div>
+                  <div className="flex justify-between font-mono text-[#cbd5e1]">
+                    <span>Full Bitmap vs Preview:</span>
+                    <span>{formatBytesCompact(lfValidation.naiveFullLayerBytes)} → {formatBytesCompact(lfValidation.previewBytes)}</span>
+                  </div>
+                  <div className="flex justify-between font-mono text-[#cbd5e1]">
+                    <span>Est. Export (JPG / PNG):</span>
+                    <span>{formatBytesCompact(lfValidation.estJpegExportBytes)} / {formatBytesCompact(lfValidation.estPngExportBytes)}</span>
+                  </div>
+                  <div className="flex justify-between items-center pt-0.5 border-t border-[#262932]">
+                    <span className="text-[#9ca3af]">Workflow Mode</span>
+                    <span className={`font-mono ${lfValidation.workflow === 'standard' ? 'text-emerald-400' : 'text-sky-300'}`}>
+                      {lfValidation.workflow === 'strip-export'
+                        ? 'Virtual Tiled + Strip Export'
+                        : lfValidation.workflow === 'virtual-tiled'
+                          ? 'Virtual Tiled Canvas'
+                          : 'Standard Raster'}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {lfValidation.warnings.length > 0 && (
+                <div className="text-[10.5px] text-amber-200 bg-amber-950/45 border border-amber-700/60 rounded px-2.5 py-1.5 space-y-1">
+                  {lfValidation.warnings.map((w, idx) => (
+                    <div key={idx}>{w}</div>
+                  ))}
+                  {lfValidation.recommendedDpi && (
+                    <button
+                      type="button"
+                      onClick={() => setDpiInput(String(lfValidation.recommendedDpi))}
+                      className="text-sky-300 underline font-medium cursor-pointer"
+                    >
+                      Apply recommended {lfValidation.recommendedDpi} DPI
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -703,9 +776,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({ doc, defaultQuality = 
             <button type="button" onClick={onClose} className="text-[#9ca3af] hover:text-white"><X className="w-4 h-4" /></button>
           </div>
         </div>
-        <div className="p-4 space-y-4">
-          <div className="text-[#9ca3af]">
-            Document: <span className="text-white font-medium">{doc.name}</span> ({doc.width} × {doc.height} px)
+        <div className="p-4 space-y-3.5">
+          <div className="bg-[#14161a] border border-[#2c303a] rounded p-2.5 space-y-1 text-[11px]">
+            <div className="text-[#cbd5e1]">
+              Document: <span className="text-white font-medium">{doc.name}</span>
+            </div>
+            <div className="font-mono text-[#9ca3af] tabular-nums">
+              {doc.width.toLocaleString()} × {doc.height.toLocaleString()} px · {doc.dpi} DPI · {formatPhysicalDimensions(doc.width, doc.height, doc.dpi)}
+            </div>
           </div>
           <label className="block space-y-1">
             <span>Format</span>
@@ -722,6 +800,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({ doc, defaultQuality = 
               <option value="psd_d">PHOTOSHOP D Native Project (.psd_d)</option>
             </select>
           </label>
+          {(() => {
+            const feasibility = assessFormatExportFeasibility(doc.width, doc.height, doc.dpi, format);
+            return (
+              <div className={`text-[10.5px] rounded px-2.5 py-2 border ${feasibility.singleSupported ? 'bg-emerald-950/30 border-emerald-800/50 text-emerald-200' : 'bg-amber-950/45 border-amber-700/60 text-amber-200'}`}>
+                {feasibility.message}
+              </div>
+            );
+          })()}
           {(format === 'jpg' || format === 'webp') && (
             <label className="block space-y-1">
               <div className="flex justify-between"><span>Quality</span><span className="font-mono">{quality}%</span></div>
@@ -1067,39 +1153,114 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
 
             {tab === 'performance' && (
               <>
-                <label className="flex items-center justify-between">
-                  <span>Hardware Performance Mode</span>
+                <label className="flex items-center justify-between gap-2">
+                  <span>Adaptive Memory Profile</span>
                   <select
                     value={draft.performance.performanceMode ?? 'auto'}
                     onChange={(e) => setDraft({ ...draft, performance: { ...draft.performance, performanceMode: e.target.value as AppPreferences['performance']['performanceMode'] } })}
                     className="bg-[#14161a] border border-[#323640] rounded px-2 py-1"
                   >
-                    <option value="auto">Auto (Adapt to Laptop / PC Specs)</option>
-                    <option value="low-end">Low-End PC Smooth Mode (Max FPS)</option>
-                    <option value="balanced">Balanced (Recommended)</option>
-                    <option value="high-quality">High Quality (Workstation)</option>
+                    <option value="auto">Auto (Detect System RAM)</option>
+                    <option value="2gb">2 GB — Ultra Low Memory</option>
+                    <option value="4gb">4 GB — Low Memory</option>
+                    <option value="6gb">6 GB — Standard</option>
+                    <option value="8gb">8 GB — Advanced</option>
+                    <option value="12gb">12 GB — Professional</option>
+                    <option value="16gb">16 GB+ — High Performance</option>
+                    <option value="low-end">Legacy Low-End Mode</option>
+                    <option value="balanced">Legacy Balanced</option>
+                    <option value="high-quality">Legacy High Quality</option>
                   </select>
                 </label>
                 {(() => {
                   const hw = detectHardwareCapabilities();
+                  const budget = getProfileBudget(resolveEffectiveProfile(draft), draft);
+                  const tileStats = pyramidTileCache.getStats();
                   return (
-                    <div className="flex items-center justify-between gap-2 bg-[#14161a] border border-[#2c303a] rounded px-2.5 py-2 text-[11px]">
-                      <div className="text-[#9ca3af] font-mono">
-                        {hw.cpuCores} threads · {hw.deviceMemoryGb ? `~${hw.deviceMemoryGb}GB RAM` : 'RAM N/A'} ·{' '}
-                        {hw.webglVersion === 2 ? 'WebGL2 GPU' : hw.webglVersion === 1 ? 'WebGL1' : 'CPU Fallback'}
+                    <div className="flex items-center justify-between gap-2 bg-[#14161a] border border-[#2c303a] rounded px-2.5 py-2 text-[10.5px]">
+                      <div className="text-[#9ca3af] font-mono space-y-0.5">
+                        <div>
+                          {hw.cpuCores} threads · {hw.deviceMemoryGb ? `~${hw.deviceMemoryGb}GB RAM` : 'RAM hidden'} ·{' '}
+                          {hw.webglVersion === 2 ? 'WebGL2' : hw.webglVersion === 1 ? 'WebGL1' : 'CPU'}
+                          {hw.webgpuSupported ? ' + WebGPU' : ''}
+                        </div>
+                        <div className="text-[#cbd5e1]">
+                          Active: {budget.label} · Tile {budget.tileSize}px · Cache {formatBytesCompact(tileStats.cachedBytes)} / {budget.tileCacheBudgetMb} MB ({tileStats.cachedTiles} tiles)
+                        </div>
                       </div>
                       {onOpenPerformanceMonitor && (
                         <button
                           type="button"
                           onClick={onOpenPerformanceMonitor}
-                          className="px-2 py-1 rounded bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-sans text-[10.5px] font-medium shrink-0 cursor-pointer"
+                          className="px-2.5 py-1 rounded bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-sans text-[10.5px] font-medium whitespace-nowrap shrink-0 cursor-pointer"
                         >
-                          Performance Monitor...
+                          Live Monitor...
                         </button>
                       )}
                     </div>
                   );
                 })()}
+                <div className="pt-1.5 border-t border-[#2b2e36] text-[10.5px] font-semibold uppercase tracking-wider text-[#60a5fa]">
+                  Large Document Performance (up to 100 ft)
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <label className="flex items-center justify-between gap-2">
+                    <span>Tile Size</span>
+                    <select
+                      value={String(draft.performance.tileSize ?? 'auto')}
+                      onChange={(e) => {
+                        const val = e.target.value === 'auto' ? 'auto' : (Number(e.target.value) as 256 | 512 | 1024);
+                        setDraft({ ...draft, performance: { ...draft.performance, tileSize: val } });
+                      }}
+                      className="bg-[#14161a] border border-[#323640] rounded px-2 py-1"
+                    >
+                      <option value="auto">Auto</option>
+                      <option value="256">256 px</option>
+                      <option value="512">512 px</option>
+                      <option value="1024">1024 px</option>
+                    </select>
+                  </label>
+                  <label className="flex items-center justify-between gap-2">
+                    <span>Tile Cache (MB)</span>
+                    <input
+                      type="number"
+                      min={16}
+                      max={1024}
+                      value={draft.performance.tileCacheBudgetMb ?? 192}
+                      onChange={(e) => setDraft({ ...draft, performance: { ...draft.performance, tileCacheBudgetMb: Math.max(16, Math.min(1024, Number(e.target.value) || 192)) } })}
+                      className="w-20 bg-[#14161a] border border-[#323640] rounded px-2 py-1 font-mono"
+                    />
+                  </label>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="flex items-center justify-between cursor-pointer">
+                    <span>Low-Memory Mode</span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.performance.lowMemoryMode)}
+                      onChange={(e) => setDraft({ ...draft, performance: { ...draft.performance, lowMemoryMode: e.target.checked } })}
+                    />
+                  </label>
+                  <label className="flex items-center justify-between cursor-pointer">
+                    <span>Background Tile Rendering</span>
+                    <input
+                      type="checkbox"
+                      checked={draft.performance.backgroundTileRendering !== false}
+                      onChange={(e) => setDraft({ ...draft, performance: { ...draft.performance, backgroundTileRendering: e.target.checked } })}
+                    />
+                  </label>
+                </div>
+                <label className="flex items-center justify-between">
+                  <span>Large-Document Warning (MP)</span>
+                  <input
+                    type="number"
+                    min={4}
+                    max={500}
+                    value={draft.performance.largeDocWarningMp ?? 24}
+                    onChange={(e) => setDraft({ ...draft, performance: { ...draft.performance, largeDocWarningMp: Math.max(4, Math.min(500, Number(e.target.value) || 24)) } })}
+                    className="w-20 bg-[#14161a] border border-[#323640] rounded px-2 py-1 font-mono"
+                  />
+                </label>
                 <label className="flex items-center justify-between">
                   <span>GPU Canvas Acceleration</span>
                   <input type="checkbox" checked={draft.performance.gpuAcceleration} onChange={(e) => setDraft({ ...draft, performance: { ...draft.performance, gpuAcceleration: e.target.checked } })} />
@@ -1209,10 +1370,11 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
               <>
                 <label className="flex items-center justify-between">
                   <span>Ruler &amp; Canvas Units</span>
-                  <select value={draft.guidesAndGrids.units} onChange={(e) => setDraft({ ...draft, guidesAndGrids: { ...draft.guidesAndGrids, units: e.target.value as 'px' | 'in' | 'cm' | '%' } })} className="bg-[#14161a] border border-[#323640] rounded px-2 py-1">
+                  <select value={draft.guidesAndGrids.units} onChange={(e) => setDraft({ ...draft, guidesAndGrids: { ...draft.guidesAndGrids, units: e.target.value as 'px' | 'in' | 'cm' | 'ft' | '%' } })} className="bg-[#14161a] border border-[#323640] rounded px-2 py-1">
                     <option value="px">Pixels (px)</option>
                     <option value="in">Inches (in)</option>
                     <option value="cm">Centimeters (cm)</option>
+                    <option value="ft">Feet (ft)</option>
                     <option value="%">Percent (%)</option>
                   </select>
                 </label>

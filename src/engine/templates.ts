@@ -1,6 +1,7 @@
 import { ColorMode, DocumentState, Layer } from './types';
 import { createPixelBuffer, defaultTransform } from './compositor';
 import { cloneLayersStructural } from './historyManager';
+import { VIRTUAL_BG_PIXEL_THRESHOLD, MAX_RASTER_BUFFER_PX } from './units';
 
 export interface DesignTemplate {
   id: string;
@@ -737,22 +738,42 @@ export function createDocumentFromDimensions(
   colorProfile?: string
 ): DocumentState {
   const now = Date.now();
+  const isLargeVirtual = width * height > VIRTUAL_BG_PIXEL_THRESHOLD || Math.max(width, height) > MAX_RASTER_BUFFER_PX;
   const layers: Layer[] = customLayers ?? [
-    {
-      id: `layer_bg_${now}`,
-      name: 'Background',
-      type: 'pixel',
-      visible: true,
-      locked: false,
-      opacity: 100,
-      fillOpacity: 100,
-      blendMode: 'normal',
-      parentId: null,
-      clippingMask: false,
-      transform: defaultTransform(),
-      pixels: bgFill === 'transparent' ? createPixelBuffer(width, height) : createPixelBuffer(width, height, bgFill),
-      styles: {},
-    },
+    isLargeVirtual
+      ? {
+          id: `layer_bg_${now}`,
+          name: 'Background',
+          type: 'fill',
+          visible: bgFill !== 'transparent',
+          locked: false,
+          opacity: bgFill === 'transparent' ? 0 : 100,
+          fillOpacity: 100,
+          blendMode: 'normal',
+          parentId: null,
+          clippingMask: false,
+          transform: defaultTransform(),
+          fill: {
+            kind: 'solid',
+            color: bgFill === 'transparent' ? '#000000' : bgFill,
+          },
+          styles: {},
+        }
+      : {
+          id: `layer_bg_${now}`,
+          name: 'Background',
+          type: 'pixel',
+          visible: true,
+          locked: false,
+          opacity: 100,
+          fillOpacity: 100,
+          blendMode: 'normal',
+          parentId: null,
+          clippingMask: false,
+          transform: defaultTransform(),
+          pixels: bgFill === 'transparent' ? createPixelBuffer(width, height) : createPixelBuffer(width, height, bgFill),
+          styles: {},
+        },
   ];
 
   const defaultProfile =

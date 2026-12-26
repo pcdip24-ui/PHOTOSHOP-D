@@ -1722,13 +1722,16 @@ export function renderDocumentToCanvas(
   } = {}
 ): void {
   const { width, height, layers } = doc;
-  const hasAdjustment = layers.some((l) => l.visible && l.type === 'adjustment' && l.adjustment);
+  const isHugeDoc = width > 4096 || height > 4096;
+  const hasAdjustment = !isHugeDoc && layers.some((l) => l.visible && l.type === 'adjustment' && l.adjustment);
   const pScale =
     !hasAdjustment && options.previewScale && options.previewScale > 0 && options.previewScale < 1
       ? options.previewScale
       : 1;
-  const outW = Math.max(1, Math.round(width * pScale));
-  const outH = Math.max(1, Math.round(height * pScale));
+  const outW = Math.max(1, Math.min(8192, Math.round(width * pScale)));
+  const outH = Math.max(1, Math.min(8192, Math.round(height * pScale)));
+  const effScaleX = outW / Math.max(1, width);
+  const effScaleY = outH / Math.max(1, height);
   if (targetCanvas.width !== outW) targetCanvas.width = outW;
   if (targetCanvas.height !== outH) targetCanvas.height = outH;
 
@@ -1739,8 +1742,8 @@ export function renderDocumentToCanvas(
   mainCtx.imageSmoothingEnabled = options.imageSmoothingEnabled ?? true;
   mainCtx.imageSmoothingQuality = options.imageSmoothingQuality ?? 'high';
   mainCtx.clearRect(0, 0, outW, outH);
-  if (pScale !== 1) {
-    mainCtx.scale(pScale, pScale);
+  if (effScaleX !== 1 || effScaleY !== 1) {
+    mainCtx.scale(effScaleX, effScaleY);
   }
 
   const canUseBase = Boolean(
@@ -1771,8 +1774,9 @@ export function renderDocumentToCanvas(
     }
 
     if (layer.type === 'adjustment' && layer.adjustment) {
-      const curImg = mainCtx.getImageData(0, 0, width, height);
-      const adjusted = applyAdjustmentToBuffer({ width, height, data: curImg.data }, layer.adjustment);
+      if (isHugeDoc) continue; // Handled at tile/viewport level for 100-ft docs
+      const curImg = mainCtx.getImageData(0, 0, outW, outH);
+      const adjusted = applyAdjustmentToBuffer({ width: outW, height: outH, data: curImg.data }, layer.adjustment);
       const op = (layer.opacity / 100) * (layer.fillOpacity / 100);
       const hasMask = Boolean(layer.mask && layer.maskEnabled !== false);
       const clipBase = layer.clippingMask && i > 0 ? layers[i - 1] : null;
@@ -1827,10 +1831,83 @@ export function renderDocumentToCanvas(
     const tightBox = translateCandidate ? computeUntranslatedLayerCanvasBox(mainCtx, layer) : null;
     const useTranslateCache = Boolean(translateCandidate && tightBox);
 
+    // Fast-path virtual fill layers (0-byte background fills on 100-ft banners!) directly onto mainCtx
+    if (
+      layer.type === 'fill' &&
+      layer.fill &&
+      !useFullStyles &&
+      !hasRasterMask &&
+      !hasVectorMask &&
+      !clipBase
+    ) {
+      mainCtx.save();
+      let parentOpacity = 1;
+      if (layer.parentId) {
+        const parent = groupMap.get(layer.parentId);
+        if (parent) parentOpacity = parent.opacity / 100;
+      }
+      const effectiveLayerOpacity = (layer.opacity / 100) * (layer.fillOpacity / 100) * parentOpacity;
+      mainCtx.globalAlpha = Math.max(0, Math.min(1, effectiveLayerOpacity));
+      mainCtx.globalCompositeOperation = mapBlendMode(layer.blendMode);
+      if (layer.fill.kind === 'pattern') {
+        drawPatternFillOnContext(mainCtx, width, height, layer.fill.pattern, layer.fill.scale);
+      } else if (layer.fill.kind === 'gradient' && layer.fill.color2) {
+        const ang = ((layer.fill.angle ?? 90) * Math.PI) / 180;
+        const grad = mainCtx.createLinearGradient(
+          width / 2 - Math.cos(ang) * width * 0.5,
+          height / 2 - Math.sin(ang) * height * 0.5,
+          width / 2 + Math.cos(ang) * width * 0.5,
+          height / 2 + Math.sin(ang) * height * 0.5
+        );
+        grad.addColorStop(0, layer.fill.color);
+        grad.addColorStop(1, layer.fill.color2);
+        mainCtx.fillStyle = grad;
+        mainCtx.fillRect(0, 0, width, height);
+      } else {
+        mainCtx.fillStyle = layer.fill.color;
+        mainCtx.fillRect(0, 0, width, height);
+      }
+      mainCtx.restore();
+      continue;
+    }
+
+    // Never allocate a giant full-document intermediate canvas when rendering huge docs at pScale < 1
+    if (
+      (isHugeDoc || pScale < 1) &&
+      !useFullStyles &&
+      !hasRasterMask &&
+      !hasVectorMask &&
+      !clipBase &&
+      !useTranslateCache
+    ) {
+      mainCtx.save();
+      let parentOpacity = 1;
+      if (layer.parentId) {
+        const parent = groupMap.get(layer.parentId);
+        if (parent) parentOpacity = parent.opacity / 100;
+      }
+      const effectiveLayerOpacity = (layer.opacity / 100) * (layer.fillOpacity / 100) * parentOpacity;
+      mainCtx.globalAlpha = Math.max(0, Math.min(1, effectiveLayerOpacity));
+      mainCtx.globalCompositeOperation = mapBlendMode(layer.blendMode);
+      if ((layer.type === 'pixel' || layer.type === 'smart') && layer.pixels) {
+        const cached = getCachedCanvasForBuffer(layer.pixels);
+        applyTransformMatrix(mainCtx, layer.transform, layer.pixels.width / 2, layer.pixels.height / 2);
+        mainCtx.drawImage(cached, 0, 0);
+      } else if (layer.type === 'shape' && layer.shape) {
+        applyTransformMatrix(mainCtx, layer.transform, layer.shape.width / 2, layer.shape.height / 2);
+        drawShapeOnContext(mainCtx, layer.shape);
+      } else if (layer.type === 'text' && layer.text) {
+        applyTransformMatrix(mainCtx, layer.transform, 0, 0);
+        drawTextOnContext(mainCtx, layer.text, doc.paths);
+      }
+      mainCtx.restore();
+      continue;
+    }
+
     // Cache expensive styled / masked / vector layers across frames so unrelated edits, nudges, drags, or toggles never recompute styles
     const canUseLayerCache =
       !needsUnderlying &&
-      (useTranslateCache || useFullStyles || hasRasterMask || hasVectorMask || Boolean(clipBase) || layer.type === 'text' || layer.type === 'shape' || layer.type === 'fill');
+      (useTranslateCache || (!isHugeDoc && (useFullStyles || hasRasterMask || hasVectorMask || Boolean(clipBase) || layer.type === 'text' || layer.type === 'shape' || layer.type === 'fill')));
 
     let layerSig = '';
     if (canUseLayerCache) {
@@ -1852,8 +1929,8 @@ export function renderDocumentToCanvas(
         drawY = layer.transform.y + cachedEntry.drawOffsetY;
       }
     } else {
-      const bufW = useTranslateCache && tightBox ? tightBox.width : width;
-      const bufH = useTranslateCache && tightBox ? tightBox.height : height;
+      const bufW = useTranslateCache && tightBox ? tightBox.width : Math.min(4096, outW);
+      const bufH = useTranslateCache && tightBox ? tightBox.height : Math.min(4096, outH);
       const offX = useTranslateCache && tightBox ? tightBox.left : 0;
       const offY = useTranslateCache && tightBox ? tightBox.top : 0;
       const renderTransform = useTranslateCache ? { ...layer.transform, x: 0, y: 0 } : layer.transform;
@@ -1873,6 +1950,8 @@ export function renderDocumentToCanvas(
       tCtx.save();
       if (useTranslateCache) {
         tCtx.translate(-offX, -offY);
+      } else if (effScaleX !== 1 || effScaleY !== 1) {
+        tCtx.scale(effScaleX, effScaleY);
       }
 
       if (layer.type === 'fill' && layer.fill) {
@@ -2006,6 +2085,180 @@ export function renderDocumentToCanvas(
         }
       }
       mainCtx.putImageData(imgData, 0, 0);
+    }
+  }
+}
+
+/**
+ * Render an exact rectangular region of a virtual document (up to 100 ft!)
+ * at any pyramid scale (<= 1.0) directly into a bounded tile or strip canvas.
+ * Never allocates a full-resolution canvas for the whole document.
+ */
+export function renderDocumentRegionToCanvas(
+  doc: DocumentState,
+  targetCanvas: HTMLCanvasElement,
+  region: { x: number; y: number; width: number; height: number },
+  scale = 1,
+  options: {
+    skipColorMode?: boolean;
+    fillBackground?: string;
+    imageSmoothingEnabled?: boolean;
+    imageSmoothingQuality?: 'low' | 'medium' | 'high';
+  } = {}
+): void {
+  const safeScale = Math.max(0.005, Math.min(2, scale));
+  const outW = Math.max(1, Math.min(4096, Math.round(region.width * safeScale)));
+  const outH = Math.max(1, Math.min(4096, Math.round(region.height * safeScale)));
+  if (targetCanvas.width !== outW) targetCanvas.width = outW;
+  if (targetCanvas.height !== outH) targetCanvas.height = outH;
+
+  const ctx = targetCanvas.getContext('2d');
+  if (!ctx) return;
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.imageSmoothingEnabled = options.imageSmoothingEnabled ?? true;
+  ctx.imageSmoothingQuality = options.imageSmoothingQuality ?? 'high';
+  ctx.clearRect(0, 0, outW, outH);
+  if (options.fillBackground) {
+    ctx.fillStyle = options.fillBackground;
+    ctx.fillRect(0, 0, outW, outH);
+  }
+  ctx.scale(outW / Math.max(1, region.width), outH / Math.max(1, region.height));
+  ctx.translate(-region.x, -region.y);
+
+  const { width, height, layers } = doc;
+  const groupMap = new Map<string, Layer>();
+  for (const l of layers) {
+    if (l.type === 'group') groupMap.set(l.id, l);
+  }
+
+  for (let i = 0; i < layers.length; i++) {
+    const layer = layers[i];
+    if (!layer.visible || layer.type === 'group') continue;
+    if (layer.parentId) {
+      const parent = groupMap.get(layer.parentId);
+      if (parent && !parent.visible) continue;
+    }
+
+    if (layer.type === 'adjustment' && layer.adjustment) {
+      const curImg = ctx.getImageData(0, 0, outW, outH);
+      const adjusted = applyAdjustmentToBuffer({ width: outW, height: outH, data: curImg.data }, layer.adjustment);
+      const op = (layer.opacity / 100) * (layer.fillOpacity / 100);
+      if (op < 1) {
+        const dst = curImg.data;
+        for (let k = 0; k < dst.length; k += 4) {
+          dst[k] = clampByte(dst[k] * (1 - op) + adjusted.data[k] * op);
+          dst[k + 1] = clampByte(dst[k + 1] * (1 - op) + adjusted.data[k + 1] * op);
+          dst[k + 2] = clampByte(dst[k + 2] * (1 - op) + adjusted.data[k + 2] * op);
+        }
+      } else {
+        curImg.data.set(adjusted.data);
+      }
+      ctx.putImageData(curImg, 0, 0);
+      continue;
+    }
+
+    const rx0 = region.x - 128;
+    const ry0 = region.y - 128;
+    const rx1 = region.x + region.width + 128;
+    const ry1 = region.y + region.height + 128;
+    if (layer.type === 'shape' && layer.shape && layer.transform.rotation === 0) {
+      const sx = layer.transform.x;
+      const sy = layer.transform.y;
+      const sw = layer.shape.width * Math.abs(layer.transform.scaleX || 1);
+      const sh = layer.shape.height * Math.abs(layer.transform.scaleY || 1);
+      const pad = Math.max(32, (layer.shape.strokeWidth || 0) * 2);
+      if (sx + sw + pad < rx0 || sx - pad > rx1 || sy + sh + pad < ry0 || sy - pad > ry1) {
+        continue;
+      }
+    }
+    if ((layer.type === 'pixel' || layer.type === 'smart') && layer.pixels && layer.transform.rotation === 0) {
+      const px = layer.transform.x;
+      const py = layer.transform.y;
+      const pw = layer.pixels.width * Math.abs(layer.transform.scaleX || 1);
+      const ph = layer.pixels.height * Math.abs(layer.transform.scaleY || 1);
+      if (px + pw < rx0 || px > rx1 || py + ph < ry0 || py > ry1) {
+        continue;
+      }
+    }
+
+    ctx.save();
+    let parentOpacity = 1;
+    if (layer.parentId) {
+      const parent = groupMap.get(layer.parentId);
+      if (parent) parentOpacity = parent.opacity / 100;
+    }
+    ctx.globalAlpha = Math.max(0, Math.min(1, (layer.opacity / 100) * (layer.fillOpacity / 100) * parentOpacity));
+    ctx.globalCompositeOperation = mapBlendMode(layer.blendMode);
+
+    const cachedStyled = styledLayerCanvasCache.get(layer.id);
+    if (cachedStyled && cachedStyled.translateCached && cachedStyled.canvas.width > 0) {
+      ctx.drawImage(
+        cachedStyled.canvas,
+        layer.transform.x + cachedStyled.drawOffsetX,
+        layer.transform.y + cachedStyled.drawOffsetY
+      );
+      ctx.restore();
+      continue;
+    }
+
+    if (layer.type === 'fill' && layer.fill) {
+      if (layer.fill.kind === 'pattern') {
+        drawPatternFillOnContext(ctx, width, height, layer.fill.pattern, layer.fill.scale);
+      } else if (layer.fill.kind === 'gradient' && layer.fill.color2) {
+        const ang = ((layer.fill.angle ?? 90) * Math.PI) / 180;
+        const grad = ctx.createLinearGradient(
+          width / 2 - Math.cos(ang) * width * 0.5,
+          height / 2 - Math.sin(ang) * height * 0.5,
+          width / 2 + Math.cos(ang) * width * 0.5,
+          height / 2 + Math.sin(ang) * height * 0.5
+        );
+        grad.addColorStop(0, layer.fill.color);
+        grad.addColorStop(1, layer.fill.color2);
+        ctx.fillStyle = grad;
+        ctx.fillRect(region.x, region.y, region.width, region.height);
+      } else {
+        ctx.fillStyle = layer.fill.color;
+        ctx.fillRect(region.x, region.y, region.width, region.height);
+      }
+    } else if ((layer.type === 'pixel' || layer.type === 'smart') && layer.pixels) {
+      const cached = getCachedCanvasForBuffer(layer.pixels);
+      applyTransformMatrix(ctx, layer.transform, layer.pixels.width / 2, layer.pixels.height / 2);
+      ctx.drawImage(cached, 0, 0);
+    } else if (layer.type === 'shape' && layer.shape) {
+      applyTransformMatrix(ctx, layer.transform, layer.shape.width / 2, layer.shape.height / 2);
+      drawShapeOnContext(ctx, layer.shape);
+    } else if (layer.type === 'text' && layer.text) {
+      applyTransformMatrix(ctx, layer.transform, 0, 0);
+      drawTextOnContext(ctx, layer.text, doc.paths);
+    }
+    ctx.restore();
+  }
+
+  ctx.restore();
+
+  if (!options.skipColorMode && (doc.colorMode !== 'RGB' || doc.softProofing)) {
+    const modeKind: 'Grayscale' | 'CMYK' = doc.colorMode === 'Grayscale' ? 'Grayscale' : 'CMYK';
+    const usedGpu = gpuColorProcessor.applyToCanvas(targetCanvas, modeKind);
+    if (!usedGpu) {
+      const imgData = ctx.getImageData(0, 0, outW, outH);
+      const d = imgData.data;
+      if (modeKind === 'Grayscale') {
+        for (let i = 0; i < d.length; i += 4) {
+          if (d[i + 3] === 0) continue;
+          const g = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
+          d[i] = g; d[i + 1] = g; d[i + 2] = g;
+        }
+      } else {
+        for (let i = 0; i < d.length; i += 4) {
+          if (d[i + 3] === 0) continue;
+          const packed = simulateCmykGamutPacked(d[i], d[i + 1], d[i + 2]);
+          d[i] = (packed >> 16) & 255;
+          d[i + 1] = (packed >> 8) & 255;
+          d[i + 2] = packed & 255;
+        }
+      }
+      ctx.putImageData(imgData, 0, 0);
     }
   }
 }
